@@ -134,6 +134,50 @@ pub struct EmulatorConfig {
     pub supports_save_states: bool,
 }
 
+fn default_emulation_preset() -> String {
+    "optimal_hd".into()
+}
+
+/// Ajustes individuales opcionales por consola que sobrescriben el perfil general.
+/// Cualquier campo `None` hereda el valor del perfil general seleccionado.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConsoleEmulationOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_scale: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_correction: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_quality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Opciones avanzadas Libretro (clave = valor exacto del núcleo) para sobrescritura manual.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_options: BTreeMap<String, String>,
+}
+
+/// Perfil general de emulación + sobrescrituras individuales por consola.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmulationConfig {
+    /// `"optimal_hd"` | `"original"` | `"performance"` | `"ultra"`
+    #[serde(default = "default_emulation_preset")]
+    pub preset: String,
+    #[serde(default)]
+    pub per_console: BTreeMap<String, ConsoleEmulationOverride>,
+}
+
+impl Default for EmulationConfig {
+    fn default() -> Self {
+        Self {
+            preset: default_emulation_preset(),
+            per_console: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub general: GeneralConfig,
@@ -142,6 +186,8 @@ pub struct AppConfig {
     pub metadata: MetadataConfig,
     pub downloads: DownloadsConfig,
     pub emulators: BTreeMap<String, EmulatorConfig>,
+    #[serde(default)]
+    pub emulation: EmulationConfig,
 }
 
 impl Default for AppConfig {
@@ -229,6 +275,7 @@ impl Default for AppConfig {
                 auto_organize: true,
             },
             emulators,
+            emulation: EmulationConfig::default(),
         }
     }
 }
@@ -350,6 +397,66 @@ impl AppConfig {
                 }
             }
         }
+        // Validar idioma de interfaz (es / en)
+        let lang = self.general.language.trim().to_lowercase();
+        let normalized_lang = if lang.starts_with("en") { "en" } else { "es" };
+        if self.general.language != normalized_lang {
+            self.general.language = normalized_lang.into();
+            changed = true;
+        }
+        // Validar perfil de emulación y sobrescrituras por consola
+        let valid_presets = ["optimal_hd", "steam_deck", "original", "performance", "ultra"];
+        if !valid_presets.contains(&self.emulation.preset.as_str()) {
+            self.emulation.preset = default_emulation_preset();
+            changed = true;
+        }
+        for ov in self.emulation.per_console.values_mut() {
+            if let Some(sc) = ov.resolution_scale {
+                let clamped = sc.clamp(1, 3);
+                if clamped != sc {
+                    ov.resolution_scale = Some(clamped);
+                    changed = true;
+                }
+            }
+            if let Some(ref ar) = ov.aspect_ratio {
+                if !matches!(ar.as_str(), "4:3" | "16:9") {
+                    ov.aspect_ratio = None;
+                    changed = true;
+                }
+            }
+            if let Some(ref sl) = ov.screen_layout {
+                if !matches!(sl.as_str(), "large_screen" | "side_by_side" | "default") {
+                    ov.screen_layout = None;
+                    changed = true;
+                }
+            }
+            if let Some(ref aq) = ov.audio_quality {
+                if !matches!(aq.as_str(), "high" | "fast") {
+                    ov.audio_quality = None;
+                    changed = true;
+                }
+            }
+            if let Some(ref lg) = ov.language {
+                if !matches!(lg.as_str(), "Spanish" | "English" | "Auto") {
+                    ov.language = None;
+                    changed = true;
+                }
+            }
+            let before = ov.custom_options.len();
+            ov.custom_options.retain(|k, _| !k.trim().is_empty());
+            if ov.custom_options.len() != before {
+                changed = true;
+            }
+        }
+        self.emulation.per_console.retain(|_, ov| {
+            ov.resolution_scale.is_some()
+                || ov.aspect_ratio.is_some()
+                || ov.screen_layout.is_some()
+                || ov.color_correction.is_some()
+                || ov.audio_quality.is_some()
+                || ov.language.is_some()
+                || !ov.custom_options.is_empty()
+        });
         changed
     }
 
@@ -420,5 +527,32 @@ mod tests {
         cfg.emulators.get_mut("ps2").unwrap().command = "flatpak run net.pcsx2.PCSX2".into();
         assert!(cfg.sanitize());
         assert_eq!(cfg.emulators["ps2"].command, "romvault-integrated");
+
+        // Verifica sanitización de perfil de emulación y sobrescrituras por consola
+        cfg.emulation.preset = "desconocido".into();
+        cfg.emulation.per_console.insert(
+            "3ds".into(),
+            ConsoleEmulationOverride {
+                resolution_scale: Some(9),
+                aspect_ratio: Some("invalid".into()),
+                screen_layout: Some("side_by_side".into()),
+                ..Default::default()
+            },
+        );
+        assert!(cfg.sanitize());
+        assert_eq!(cfg.emulation.preset, "optimal_hd");
+        assert_eq!(cfg.emulation.per_console["3ds"].resolution_scale, Some(3));
+        assert_eq!(cfg.emulation.per_console["3ds"].aspect_ratio, None);
+        assert_eq!(
+            cfg.emulation.per_console["3ds"].screen_layout.as_deref(),
+            Some("side_by_side")
+        );
+
+        // Verifica que steam_deck y el idioma inglés se preservan tras sanitize()
+        cfg.emulation.preset = "steam_deck".into();
+        cfg.general.language = "en".into();
+        assert!(!cfg.sanitize());
+        assert_eq!(cfg.emulation.preset, "steam_deck");
+        assert_eq!(cfg.general.language, "en");
     }
 }

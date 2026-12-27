@@ -2,17 +2,8 @@
 	import Icon from './Icon.svelte';
 	import { api, formatBytes, formatEta, formatSpeed, resolveMediaSrc } from '$lib/stores/api';
 	import { downloadsState, toggleDrawer, refreshDownloads } from '$lib/stores/downloads.svelte';
+	import { t, translateDownloadStatus } from '$lib/stores/i18n.svelte';
 	import { addToast } from '$lib/stores/library.svelte';
-
-	const statusLabel: Record<string, string> = {
-		queued: 'En cola',
-		downloading: 'Descargando',
-		verifying: 'Verificando hashes…',
-		paused: 'Pausada',
-		completed: 'Completada',
-		error: 'Error',
-		cancelled: 'Cancelada'
-	};
 
 	async function action(fn: () => Promise<unknown>, okMsg?: string) {
 		try {
@@ -25,14 +16,14 @@
 	}
 
 	async function clearHistory() {
-		await action(() => api.clearDownloads(), 'Historial de descargas limpiado');
+		await action(() => api.clearDownloads(), t('downloads.queueHistoryCleared'));
 	}
 </script>
 
 {#if downloadsState.drawerOpen}
 	<button
 		type="button"
-		aria-label="Cerrar cola de descargas"
+		aria-label={t('downloads.closeQueue')}
 		onclick={() => toggleDrawer(false)}
 		class="fixed inset-0 z-40 bg-black/65"
 	></button>
@@ -46,7 +37,7 @@
 	<div class="flex items-center justify-between border-b border-white/10 px-5 py-4">
 		<div class="flex items-center gap-2.5">
 			<Icon name="download" size={20} class="text-[#00d4ff]" />
-			<h2 class="text-lg font-extrabold text-white">Cola de descargas</h2>
+			<h2 class="text-lg font-extrabold text-white">{t('downloads.queueTitle')}</h2>
 		</div>
 		<div class="flex items-center gap-2">
 			{#if downloadsState.items.some((t) => ['completed', 'error', 'cancelled'].includes(t.status))}
@@ -55,7 +46,7 @@
 					onclick={clearHistory}
 					class="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-bold text-slate-300 hover:bg-white/15 hover:text-white"
 				>
-					Limpiar
+					{t('downloads.clear')}
 				</button>
 			{/if}
 			<button
@@ -73,7 +64,7 @@
 		{#if downloadsState.items.length === 0}
 			<div class="flex h-48 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-white/10 text-center text-slate-400">
 				<Icon name="download" size={28} class="text-slate-600" />
-				<p class="text-sm font-medium">No hay descargas en la cola</p>
+				<p class="text-sm font-medium">{t('downloads.emptyQueue')}</p>
 			</div>
 		{:else}
 			{#each downloadsState.items as task (task.id)}
@@ -92,7 +83,7 @@
 						<div class="min-w-0 flex-1">
 							<div class="truncate text-sm font-bold text-white">{task.title}</div>
 							<div class="mt-0.5 flex items-center justify-between text-xs text-slate-400">
-								<span class="uppercase">{task.console} · {statusLabel[task.status] ?? task.status}</span>
+								<span class="uppercase">{task.console} · {translateDownloadStatus(task.status)}</span>
 								<span class="font-semibold text-[#00d4ff]">{task.progress_pct.toFixed(0)}%</span>
 							</div>
 
@@ -127,7 +118,7 @@
 										onclick={() => action(() => api.pauseDownload(task.id))}
 										class="flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20"
 									>
-										<Icon name="pause" size={12} /> Pausar
+										<Icon name="pause" size={12} /> {t('downloads.pause')}
 									</button>
 								{/if}
 								{#if task.status === 'paused' || (task.status === 'queued' && task.retries > 0)}
@@ -136,7 +127,7 @@
 										onclick={() => action(() => api.resumeDownload(task.id))}
 										class="flex items-center gap-1 rounded-lg bg-[#00d4ff] px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-[#38bdf8]"
 									>
-										<Icon name="play" size={12} /> Reanudar
+										<Icon name="play" size={12} /> {t('downloads.resume')}
 									</button>
 								{/if}
 								{#if task.status === 'error' || task.status === 'cancelled'}
@@ -145,7 +136,7 @@
 										onclick={() => action(() => api.retryDownload(task.id))}
 										class="flex items-center gap-1 rounded-lg bg-[#00d4ff] px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-[#38bdf8]"
 									>
-										<Icon name="refresh" size={12} /> Reintentar
+										<Icon name="refresh" size={12} /> {t('downloads.retry')}
 									</button>
 								{/if}
 								{#if task.status !== 'completed' && task.status !== 'cancelled'}
@@ -154,7 +145,7 @@
 										onclick={() => action(() => api.cancelDownload(task.id))}
 										class="flex items-center gap-1 rounded-lg bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/25"
 									>
-										<Icon name="x" size={12} /> Cancelar
+										<Icon name="x" size={12} /> {t('downloads.cancel')}
 									</button>
 								{/if}
 							</div>
@@ -171,7 +162,7 @@
 			onclick={() => toggleDrawer(false)}
 			class="flex w-full items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[0.06] py-2.5 text-sm font-semibold text-white transition hover:bg-[#00d4ff] hover:text-slate-950"
 		>
-			Abrir gestor completo de descargas
+			{t('downloads.openFull')}
 		</a>
 	</div>
 </aside>

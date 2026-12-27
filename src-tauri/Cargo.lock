@@ -3182,7 +3182,7 @@ dependencies = [
 
 [[package]]
 name = "romvault"
-version = "0.4.0"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3190,6 +3190,7 @@ dependencies = [
  "crc32fast",
  "dirs 5.0.1",
  "futures-util",
+ "gtk",
  "hex",
  "libc",
  "libloading",

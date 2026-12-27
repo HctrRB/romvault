@@ -7,12 +7,14 @@
 		formatBytes,
 		INTEGRATED_CONSOLES,
 		resolveMediaSrc,
+		type LanguageOption,
 		type RegionVariant,
 		type RomEntry,
 		type SaveStateInfo,
 		type VerificationResult
 	} from '$lib/stores/api';
 	import { findDownloadForRom, refreshDownloads, toggleDrawer } from '$lib/stores/downloads.svelte';
+	import { t } from '$lib/stores/i18n.svelte';
 	import { addToast, consoleMetaById, updateRomInShelves } from '$lib/stores/library.svelte';
 
 	interface Props {
@@ -46,6 +48,60 @@
 		variants.reduce((acc, v) => acc + v.sources_count, 0) || rom.sources_count || 1
 	);
 
+	// Lista unificada de idiomas disponibles entre todas las regiones/fuentes del juego
+	// (priorizando las opciones que coinciden con la región actualmente seleccionada)
+	let allLanguageChoices = $derived.by(() => {
+		const map = new Map<string, { opt: LanguageOption; region: string; inCurrentRegion: boolean }>();
+		// Primero los idiomas de la región activa
+		if (selectedVariant) {
+			for (const opt of selectedVariant.language_options ?? []) {
+				map.set(opt.code, { opt, region: selectedVariant.region, inCurrentRegion: true });
+			}
+		}
+		// Luego idiomas adicionales disponibles en otras regiones/fuentes del mismo juego
+		for (const v of variants) {
+			for (const opt of v.language_options ?? []) {
+				if (!map.has(opt.code)) {
+					map.set(opt.code, { opt, region: v.region, inCurrentRegion: false });
+				}
+			}
+		}
+		return Array.from(map.values());
+	});
+
+	let activeLanguageCodes = $derived(selectedVariant?.languages ?? []);
+
+	async function switchRomById(targetRomId: string) {
+		if (!targetRomId || targetRomId === rom.id) return;
+		loadingVariant = true;
+		confirmingDelete = false;
+		verifyInfo = null;
+		try {
+			const detail = await api.getRomDetail(targetRomId);
+			loadedVariantsForId = detail.id;
+			rom = detail;
+			onUpdated?.(detail);
+			if (detail.local_path) {
+				saveStates = await api.listSaveStates(detail.id).catch(() => []);
+			} else {
+				saveStates = [];
+				selectedState = '';
+			}
+		} catch (e) {
+			addToast(String(e), 'error');
+		} finally {
+			loadingVariant = false;
+		}
+	}
+
+	async function selectRegion(variant: RegionVariant) {
+		await switchRomById(variant.primary_rom_id);
+	}
+
+	async function selectLanguage(opt: LanguageOption) {
+		await switchRomById(opt.rom_id);
+	}
+
 	let loadedVariantsForId = '';
 	$effect(() => {
 		const id = rom.id;
@@ -62,29 +118,6 @@
 				});
 		}
 	});
-
-	async function selectRegion(variant: RegionVariant) {
-		if (variant.primary_rom_id === rom.id) return;
-		loadingVariant = true;
-		confirmingDelete = false;
-		verifyInfo = null;
-		try {
-			const detail = await api.getRomDetail(variant.primary_rom_id);
-			loadedVariantsForId = detail.id;
-			rom = detail;
-			onUpdated?.(detail);
-			if (detail.local_path) {
-				saveStates = await api.listSaveStates(detail.id).catch(() => []);
-			} else {
-				saveStates = [];
-				selectedState = '';
-			}
-		} catch (e) {
-			addToast(String(e), 'error');
-		} finally {
-			loadingVariant = false;
-		}
-	}
 
 	onMount(async () => {
 		if (rom.local_path) {
@@ -113,7 +146,7 @@
 			await api.enqueueDownload(rom.id);
 			await refreshDownloads();
 			toggleDrawer(true);
-			addToast(`Añadido a la cola: ${rom.clean_title}`, 'success');
+			addToast(t('detail.queuedToast', { title: rom.clean_title }), 'success');
 		} catch (e) {
 			addToast(String(e), 'error');
 		} finally {
@@ -139,7 +172,7 @@
 			rom = { ...rom, is_favorite: fav };
 			updateRomInShelves(rom);
 			onUpdated?.(rom);
-			addToast(fav ? 'Añadida a favoritos' : 'Quitada de favoritos', 'info');
+			addToast(fav ? t('detail.addedFav') : t('detail.removedFav'), 'info');
 		} catch (e) {
 			addToast(String(e), 'error');
 		}
@@ -198,7 +231,7 @@
 			class="bp-focusable mb-6 inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#151728]/95 px-4 py-2 text-sm font-semibold text-slate-200 transition hover:bg-[#1e223a] hover:text-white"
 		>
 			<Icon name="chevron-left" size={18} />
-			<span>Volver</span>
+			<span>{t('detail.back')}</span>
 		</button>
 
 		<div class="grid grid-cols-1 gap-8 lg:grid-cols-[360px_1fr] xl:grid-cols-[400px_1fr]">
@@ -260,11 +293,11 @@
 						{/if}
 						{#if rom.dat_verified}
 							<span class="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-3 py-1 text-xs font-bold text-emerald-300">
-								<Icon name="shield-check" size={14} /> Verificada {rom.dat_name ?? 'DAT'}
+								<Icon name="shield-check" size={14} /> {t('detail.verified')} {rom.dat_name ?? 'DAT'}
 							</span>
 						{/if}
 						<span class="rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1 text-xs font-medium text-slate-300">
-							Fuente automática · {selectedVariant?.fastest_source ?? 'auto'} ({totalMirrors} {totalMirrors === 1 ? 'espejo' : 'espejos'})
+							{t('detail.autoSource')} · {selectedVariant?.fastest_source ?? 'auto'} ({totalMirrors} {totalMirrors === 1 ? t('detail.mirror') : t('detail.mirrors')})
 						</span>
 					</div>
 
@@ -276,35 +309,66 @@
 					{/if}
 
 					{#if variants.length > 0}
-						<div class="mt-4 flex flex-col gap-2">
-							<span class="text-xs font-extrabold uppercase tracking-wider text-slate-400">
-								Región disponible
-							</span>
-							<div class="flex flex-wrap items-center gap-2">
-								{#each variants as v (v.region)}
-									<button
-										type="button"
-										data-bp-focus="true"
-										disabled={loadingVariant}
-										onclick={() => selectRegion(v)}
-										class="bp-focusable inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-bold transition {v.region.toLowerCase() === currentRegion.toLowerCase() || v.primary_rom_id === rom.id
-											? 'border-[#00d4ff] bg-[#00d4ff]/20 text-white'
-											: 'border-white/10 bg-white/[0.05] text-slate-300 hover:border-white/25 hover:text-white'} disabled:opacity-60"
-									>
-										<span>{v.region}</span>
-										{#if v.is_downloaded}
-											<span class="inline-flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500 text-slate-950" title="Descargada en local">
-												<Icon name="check" size={11} />
-											</span>
-										{/if}
-										{#if v.sources_count > 1}
-											<span class="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300">
-												{v.sources_count}
-											</span>
-										{/if}
-									</button>
-								{/each}
+						<div class="mt-4 flex flex-col gap-3">
+							<div class="flex flex-col gap-2">
+								<span class="text-xs font-extrabold uppercase tracking-wider text-slate-400">
+									{t('detail.availableRegion')}
+								</span>
+								<div class="flex flex-wrap items-center gap-2">
+									{#each variants as v (v.region)}
+										<button
+											type="button"
+											data-bp-focus="true"
+											disabled={loadingVariant}
+											onclick={() => selectRegion(v)}
+											class="bp-focusable inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-bold transition {v.region.toLowerCase() === currentRegion.toLowerCase() || v.primary_rom_id === rom.id
+												? 'border-[#00d4ff] bg-[#00d4ff]/20 text-white'
+												: 'border-white/10 bg-white/[0.05] text-slate-300 hover:border-white/25 hover:text-white'} disabled:opacity-60"
+										>
+											<span>{v.region}</span>
+											{#if v.is_downloaded}
+												<span class="inline-flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500 text-slate-950" title={t('detail.localDownloaded')}>
+													<Icon name="check" size={11} />
+												</span>
+											{/if}
+											{#if v.sources_count > 1}
+												<span class="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300">
+													{v.sources_count}
+												</span>
+											{/if}
+										</button>
+									{/each}
+								</div>
 							</div>
+
+							{#if allLanguageChoices.length > 0}
+								<div class="flex flex-col gap-2">
+									<span class="text-xs font-extrabold uppercase tracking-wider text-slate-400">
+										{t('detail.availableLanguage')}
+									</span>
+									<div class="flex flex-wrap items-center gap-2">
+										{#each allLanguageChoices as choice (choice.opt.code)}
+											<button
+												type="button"
+												data-bp-focus="true"
+												disabled={loadingVariant}
+												onclick={() => selectLanguage(choice.opt)}
+												class="bp-focusable inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition {activeLanguageCodes.includes(choice.opt.code)
+													? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-100'
+													: 'border-white/10 bg-white/[0.04] text-slate-300 hover:border-white/25 hover:text-white'} disabled:opacity-60"
+											>
+												<span>{choice.opt.label}</span>
+												<span class="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
+													{choice.opt.code}
+												</span>
+												{#if !choice.inCurrentRegion}
+													<span class="text-[10px] font-medium text-slate-400">({choice.region})</span>
+												{/if}
+											</button>
+										{/each}
+									</div>
+								</div>
+							{/if}
 						</div>
 					{/if}
 				</div>
@@ -318,7 +382,7 @@
 						class="bp-focusable flex items-center gap-2.5 rounded-2xl bg-white px-8 py-4 text-lg font-black text-slate-950 shadow-xl transition hover:scale-[1.02] hover:bg-[#00d4ff]"
 					>
 						<Icon name="play" size={22} />
-						<span>{INTEGRATED_CONSOLES.includes(rom.console) ? 'Jugar (Integrado)' : 'Jugar'}</span>
+						<span>{INTEGRATED_CONSOLES.includes(rom.console) ? t('detail.playIntegrated') : t('detail.play')}</span>
 					</button>
 
 					{#if rom.local_path && selectedState}
@@ -330,7 +394,7 @@
 							class="bp-focusable flex items-center gap-2 rounded-2xl border border-emerald-400/35 bg-emerald-500/15 px-6 py-4 text-base font-bold text-emerald-200 transition hover:bg-emerald-500 hover:text-slate-950"
 						>
 							<Icon name="play" size={19} />
-							<span>Cargar estado</span>
+							<span>{t('detail.loadState')}</span>
 						</button>
 					{/if}
 
@@ -345,7 +409,7 @@
 								: 'bg-[#00d4ff] text-slate-950 shadow-[#00d4ff]/30 hover:bg-[#38bdf8]'} disabled:opacity-60"
 						>
 							<Icon name="download" size={21} />
-							<span>{dlTask ? `Descargando ${dlTask.progress_pct.toFixed(0)}%` : rom.local_path ? 'Volver a descargar' : 'Descargar'}</span>
+							<span>{dlTask ? t('detail.downloadingPct', { pct: dlTask.progress_pct.toFixed(0) }) : rom.local_path ? t('detail.redownload') : t('detail.download')}</span>
 						</button>
 					{/if}
 
@@ -358,7 +422,7 @@
 							: 'border-white/10 bg-white/[0.06] text-white hover:bg-white/15'}"
 					>
 						<Icon name={rom.is_favorite ? 'heart-filled' : 'heart'} size={20} />
-						<span>{rom.is_favorite ? 'Favorita' : 'Favorito'}</span>
+						<span>{rom.is_favorite ? t('detail.favorited') : t('detail.favorite')}</span>
 					</button>
 
 					{#if rom.local_path}
@@ -370,7 +434,7 @@
 							class="bp-focusable flex items-center gap-2 rounded-2xl border border-white/10 bg-white/[0.06] px-5 py-4 text-base font-bold text-slate-200 transition hover:bg-white/15 hover:text-white"
 						>
 							<Icon name="shield-check" size={20} />
-							<span>Verificar DAT</span>
+							<span>{t('detail.verifyDat')}</span>
 						</button>
 
 						{#if confirmingDelete}
@@ -382,14 +446,14 @@
 								class="bp-focusable flex items-center gap-2 rounded-2xl bg-rose-600 px-5 py-4 text-base font-extrabold text-white transition hover:bg-rose-500"
 							>
 								<Icon name="trash" size={20} />
-								<span>¿Confirmar borrado?</span>
+								<span>{t('detail.confirmDelete')}</span>
 							</button>
 							<button
 								type="button"
 								onclick={() => (confirmingDelete = false)}
 								class="rounded-2xl border border-white/10 bg-[#151728] px-4 py-4 text-base font-bold text-slate-300 hover:bg-white/10"
 							>
-								Cancelar
+								{t('detail.cancel')}
 							</button>
 						{:else}
 							<button
@@ -400,7 +464,7 @@
 								class="bp-focusable flex items-center gap-2 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-5 py-4 text-base font-bold text-rose-300 transition hover:bg-rose-500/25"
 							>
 								<Icon name="trash" size={20} />
-								<span>Eliminar</span>
+								<span>{t('detail.delete')}</span>
 							</button>
 						{/if}
 					{/if}
@@ -408,12 +472,12 @@
 
 				{#if saveStates.length > 0}
 					<div class="flex flex-wrap items-center gap-3 rounded-2xl border border-white/10 bg-white/[0.04] p-4">
-						<span class="text-sm font-bold text-slate-200">Cargar save state:</span>
+						<span class="text-sm font-bold text-slate-200">{t('detail.loadSaveState')}</span>
 						<select
 							bind:value={selectedState}
 							class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2 text-sm text-white outline-none focus:border-[#00d4ff]"
 						>
-							<option value="">Inicio normal</option>
+							<option value="">{t('detail.normalBoot')}</option>
 							{#each saveStates as s}
 								<option value={s.path}>{s.name} ({formatBytes(s.size_bytes)})</option>
 							{/each}
@@ -423,36 +487,36 @@
 
 				<!-- Sinopsis -->
 				<div class="rounded-3xl border border-white/10 bg-[#151728]/95 p-6">
-					<h2 class="mb-2 text-lg font-extrabold text-white">Descripción</h2>
+					<h2 class="mb-2 text-lg font-extrabold text-white">{t('detail.description')}</h2>
 					<p class="leading-relaxed text-slate-300">
-						{rom.description ?? 'No hay sinopsis disponible aún. Configura tus credenciales gratuitas de ScreenScraper.fr o TheGamesDB en Ajustes para enriquecer automáticamente la ficha.'}
+						{rom.description ?? t('detail.noDescription')}
 					</p>
 				</div>
 
 				<!-- Ficha técnica y hashes -->
 				<div class="grid grid-cols-1 gap-4 md:grid-cols-2">
 					<div class="rounded-2xl border border-white/10 bg-[#15152b]/80 p-5">
-						<h3 class="mb-3 text-sm font-extrabold uppercase tracking-wider text-slate-400">Información del archivo</h3>
+						<h3 class="mb-3 text-sm font-extrabold uppercase tracking-wider text-slate-400">{t('detail.fileInfo')}</h3>
 						<dl class="space-y-2 text-sm">
-							<div class="flex justify-between gap-2"><dt class="text-slate-400">Archivo</dt><dd class="truncate font-mono text-slate-100">{rom.file_name}</dd></div>
-							<div class="flex justify-between gap-2"><dt class="text-slate-400">Tamaño</dt><dd class="font-semibold text-white">{formatBytes(rom.file_size)}</dd></div>
-							<div class="flex justify-between gap-2"><dt class="text-slate-400">Idioma</dt><dd class="text-slate-200">{rom.language ?? 'No especificado'}</dd></div>
-							<div class="flex justify-between gap-2"><dt class="text-slate-400">Partidas</dt><dd class="text-slate-200">{rom.play_count}</dd></div>
+							<div class="flex justify-between gap-2"><dt class="text-slate-400">{t('detail.file')}</dt><dd class="truncate font-mono text-slate-100">{rom.file_name}</dd></div>
+							<div class="flex justify-between gap-2"><dt class="text-slate-400">{t('detail.size')}</dt><dd class="font-semibold text-white">{formatBytes(rom.file_size)}</dd></div>
+							<div class="flex justify-between gap-2"><dt class="text-slate-400">{t('detail.language')}</dt><dd class="text-slate-200">{selectedVariant?.language_options?.length ? selectedVariant.language_options.map((o) => o.label).join(', ') : (rom.language ?? t('detail.unspecified'))}</dd></div>
+							<div class="flex justify-between gap-2"><dt class="text-slate-400">{t('detail.plays')}</dt><dd class="text-slate-200">{rom.play_count}</dd></div>
 							{#if rom.local_path}
-								<div class="flex justify-between gap-2"><dt class="text-slate-400">Ruta local</dt><dd class="truncate font-mono text-xs text-emerald-300" title={rom.local_path}>{rom.local_path}</dd></div>
+								<div class="flex justify-between gap-2"><dt class="text-slate-400">{t('detail.localPath')}</dt><dd class="truncate font-mono text-xs text-emerald-300" title={rom.local_path}>{rom.local_path}</dd></div>
 							{/if}
 						</dl>
 					</div>
 
 					<div class="rounded-2xl border border-white/10 bg-[#15152b]/80 p-5">
-						<h3 class="mb-3 text-sm font-extrabold uppercase tracking-wider text-slate-400">Verificación (Hashes)</h3>
+						<h3 class="mb-3 text-sm font-extrabold uppercase tracking-wider text-slate-400">{t('detail.hashes')}</h3>
 						<dl class="space-y-2 font-mono text-xs">
-							<div class="flex justify-between gap-2"><dt class="text-slate-400">CRC32</dt><dd class="text-[#00d4ff]">{rom.crc32 ?? verifyInfo?.crc32 ?? 'Pendiente'}</dd></div>
-							<div class="flex justify-between gap-2"><dt class="text-slate-400">MD5</dt><dd class="truncate text-slate-200">{rom.md5 ?? verifyInfo?.md5 ?? 'Pendiente'}</dd></div>
-							<div class="flex justify-between gap-2"><dt class="text-slate-400">SHA1</dt><dd class="truncate text-slate-200">{rom.sha1 ?? verifyInfo?.sha1 ?? 'Pendiente'}</dd></div>
+							<div class="flex justify-between gap-2"><dt class="text-slate-400">CRC32</dt><dd class="text-[#00d4ff]">{rom.crc32 ?? verifyInfo?.crc32 ?? t('detail.pending')}</dd></div>
+							<div class="flex justify-between gap-2"><dt class="text-slate-400">MD5</dt><dd class="truncate text-slate-200">{rom.md5 ?? verifyInfo?.md5 ?? t('detail.pending')}</dd></div>
+							<div class="flex justify-between gap-2"><dt class="text-slate-400">SHA1</dt><dd class="truncate text-slate-200">{rom.sha1 ?? verifyInfo?.sha1 ?? t('detail.pending')}</dd></div>
 							{#if verifyInfo?.duplicate_of}
 								<div class="mt-2 rounded-lg bg-amber-500/15 p-2 font-sans text-amber-300">
-									Duplicado detectado de: {verifyInfo.duplicate_of}
+									{t('detail.duplicateOf')} {verifyInfo.duplicate_of}
 								</div>
 							{/if}
 						</dl>

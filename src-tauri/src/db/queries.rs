@@ -1,12 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
-use crate::metadata::libretro_thumbs::normalize_match_key;
-use crate::models::{DownloadTask, LibraryStats, RegionVariant, RemoteRom, RomEntry, SearchQuery};
+use crate::metadata::libretro_thumbs::{normalize_match_key, strip_latin_diacritics};
+use crate::models::{
+    DownloadTask, LanguageOption, LibraryStats, PagedRomResults, RegionVariant, RemoteRom,
+    RomEntry, SearchQuery,
+};
 use crate::sources::ranking::{friendly_source_name, SourceSpeedTracker};
 
 /// Calcula la clave canónica de agrupación para un juego a partir de su título limpio.
@@ -83,6 +86,206 @@ pub fn backfill_game_keys(conn: &mut Connection) -> Result<usize> {
     Ok(count)
 }
 
+/// Limpia títulos truncados heredados (ej. `1080 TenEighty Snowboarding [E`, `AAAHH!!! Real Monsters [Europe`)
+/// y recalcula `game_key` en toda la tabla para fusionar duplicados existentes.
+pub fn recompute_all_game_keys(conn: &mut Connection) -> Result<usize> {
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt = conn.prepare("SELECT id, clean_title, game_key FROM roms")?;
+        let iter = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2).unwrap_or_default(),
+            ))
+        })?;
+        iter.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut updates: Vec<(String, String, String)> = Vec::new();
+    for (id, clean_title, old_key) in rows {
+        let mut fixed_title = clean_title.clone();
+        for (open, close) in [('(', ')'), ('[', ']')] {
+            if let (Some(oi), None) = (fixed_title.rfind(open), fixed_title.rfind(close)) {
+                fixed_title = fixed_title[..oi].trim().to_string();
+            } else if let (Some(oi), Some(ci)) = (fixed_title.rfind(open), fixed_title.rfind(close)) {
+                if oi > ci {
+                    fixed_title = fixed_title[..oi].trim().to_string();
+                }
+            }
+        }
+        let new_key = compute_game_key(&fixed_title);
+        if new_key != old_key || fixed_title != clean_title {
+            updates.push((id, fixed_title, new_key));
+        }
+    }
+
+    if updates.is_empty() {
+        return Ok(0);
+    }
+
+    let tx = conn.transaction()?;
+    let count = updates.len();
+    {
+        let mut stmt =
+            tx.prepare_cached("UPDATE roms SET clean_title = ?2, game_key = ?3 WHERE id = ?1")?;
+        for (id, title, key) in updates {
+            stmt.execute(params![id, title, key])?;
+        }
+    }
+    tx.commit()?;
+    Ok(count)
+}
+
+fn canonical_lang_code(token: &str) -> Option<&'static str> {
+    match token.trim().to_lowercase().as_str() {
+        "es" | "esp" | "spa" | "spanish" | "espanol" | "español" | "t-es" | "t+es" => Some("Es"),
+        "en" | "eng" | "english" | "english only" | "t-en" | "t+en" => Some("En"),
+        "fr" | "fre" | "fra" | "french" | "français" | "t-fr" => Some("Fr"),
+        "de" | "ger" | "deu" | "german" | "deutsch" | "t-de" => Some("De"),
+        "it" | "ita" | "italian" | "italiano" | "t-it" | "t+it" => Some("It"),
+        "ja" | "jp" | "jpn" | "japanese" | "jap" => Some("Ja"),
+        "pt" | "por" | "portuguese" | "pt-br" | "t-pt" => Some("Pt"),
+        "nl" | "dut" | "nld" | "dutch" => Some("Nl"),
+        "sv" | "swe" | "swedish" => Some("Sv"),
+        "zh" | "chi" | "zho" | "chinese" => Some("Zh"),
+        "ko" | "kor" | "korean" => Some("Ko"),
+        "ru" | "rus" | "russian" | "t-ru" => Some("Ru"),
+        _ => None,
+    }
+}
+
+pub fn language_display_name(code: &str) -> &'static str {
+    match code {
+        "Es" => "Español",
+        "En" => "English",
+        "Fr" => "Français",
+        "De" => "Deutsch",
+        "It" => "Italiano",
+        "Ja" => "日本語",
+        "Pt" => "Português",
+        "Nl" => "Nederlands",
+        "Sv" => "Svenska",
+        "Zh" => "中文",
+        "Ko" => "한국어",
+        "Ru" => "Русский",
+        _ => "Global",
+    }
+}
+
+fn language_priority(code: &str) -> i32 {
+    match code {
+        "Es" => 100,
+        "En" => 90,
+        "Fr" => 70,
+        "De" => 68,
+        "It" => 66,
+        "Pt" => 64,
+        "Ja" => 50,
+        _ => 30,
+    }
+}
+
+/// Extrae y normaliza los códigos de idioma reales disponibles en una ROM
+/// a partir de `language`, `title`, `file_name` y (como respaldo) su `region`.
+pub fn extract_normalized_languages(
+    language: Option<&str>,
+    region: Option<&str>,
+    title: &str,
+    file_name: &str,
+) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    fn push_code(found: &mut Vec<String>, code: &str) {
+        if !found.iter().any(|x| x == code) {
+            found.push(code.to_string());
+        }
+    }
+
+    if let Some(raw_lang) = language {
+        for part in raw_lang.split(|c: char| matches!(c, ',' | '/' | ';' | '+' | '|')) {
+            if let Some(code) = canonical_lang_code(part) {
+                push_code(&mut found, code);
+            }
+        }
+    }
+
+    // Buscar etiquetas entre paréntesis/corchetes en title y file_name: (En,Fr,De,Es,It), [T-Es], [T-It ...]
+    for hay in [title, file_name] {
+        for seg in hay.split(|c: char| matches!(c, '(' | ')' | '[' | ']')) {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() || trimmed.len() > 48 {
+                continue;
+            }
+            let low = trimmed.to_lowercase();
+            if low.starts_with("t-es") || low.starts_with("t+es") {
+                push_code(&mut found, "Es");
+                continue;
+            }
+            if low.starts_with("t-en") || low.starts_with("t+en") {
+                push_code(&mut found, "En");
+                continue;
+            }
+            if low.starts_with("t-it") || low.starts_with("t+it") {
+                push_code(&mut found, "It");
+                continue;
+            }
+            if low.starts_with("t-fr") || low.starts_with("t+fr") {
+                push_code(&mut found, "Fr");
+                continue;
+            }
+            if low.starts_with("t-pt") || low.starts_with("t+pt") {
+                push_code(&mut found, "Pt");
+                continue;
+            }
+            if trimmed.contains(',') {
+                let parts: Vec<&str> = trimmed.split(',').collect();
+                let mut codes = Vec::new();
+                if parts.iter().all(|p| {
+                    if let Some(c) = canonical_lang_code(p) {
+                        codes.push(c);
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    for c in codes {
+                        push_code(&mut found, c);
+                    }
+                }
+            } else if let Some(code) = canonical_lang_code(trimmed) {
+                push_code(&mut found, code);
+            }
+        }
+    }
+
+    // Respaldo semántico por región si la fuente no incluyó etiqueta explícita de idioma
+    if found.is_empty() {
+        let reg = region.unwrap_or("").to_lowercase();
+        if reg.contains("spain") {
+            push_code(&mut found, "Es");
+        } else if reg.contains("japan") {
+            push_code(&mut found, "Ja");
+        } else if reg.contains("france") {
+            push_code(&mut found, "Fr");
+        } else if reg.contains("germany") {
+            push_code(&mut found, "De");
+        } else if reg.contains("italy") {
+            push_code(&mut found, "It");
+        } else if reg.contains("brazil") || reg.contains("portugal") {
+            push_code(&mut found, "Pt");
+        } else if reg.contains("korea") {
+            push_code(&mut found, "Ko");
+        } else if reg.contains("china") || reg.contains("taiwan") {
+            push_code(&mut found, "Zh");
+        } else {
+            // USA, Europe, World, UK, Australia, Global
+            push_code(&mut found, "En");
+        }
+    }
+
+    found.sort_by(|a, b| language_priority(b).cmp(&language_priority(a)).then_with(|| a.cmp(b)));
+    found
+}
+
 /// Agrupa entradas por `(console, game_key)` devolviendo una sola ficha por juego con los
 /// mejores metadatos fusionados, regiones disponibles y contador de espejos.
 pub fn deduplicate_rom_entries(entries: Vec<RomEntry>) -> Vec<RomEntry> {
@@ -111,16 +314,25 @@ pub fn deduplicate_rom_entries(entries: Vec<RomEntry>) -> Vec<RomEntry> {
             let b_local = b.local_path.as_deref().is_some_and(|s| !s.is_empty());
             let a_box_local = a.boxart_local.as_deref().is_some_and(|s| !s.is_empty());
             let b_box_local = b.boxart_local.as_deref().is_some_and(|s| !s.is_empty());
-            let a_box_url = a.boxart_url.as_deref().is_some_and(|s| !s.is_empty());
-            let b_box_url = b.boxart_url.as_deref().is_some_and(|s| !s.is_empty());
+            let a_good_url = a
+                .boxart_url
+                .as_deref()
+                .is_some_and(|s| !s.is_empty() && !s.contains("dl.vimm.net"));
+            let b_good_url = b
+                .boxart_url
+                .as_deref()
+                .is_some_and(|s| !s.is_empty() && !s.contains("dl.vimm.net"));
+            let a_clean_ok = !a.clean_title.contains('[') && !a.clean_title.contains('(');
+            let b_clean_ok = !b.clean_title.contains('[') && !b.clean_title.contains('(');
             let a_desc = a.description.as_deref().is_some_and(|s| !s.is_empty());
             let b_desc = b.description.as_deref().is_some_and(|s| !s.is_empty());
 
             b_local
                 .cmp(&a_local)
                 .then_with(|| b.is_favorite.cmp(&a.is_favorite))
+                .then_with(|| b_clean_ok.cmp(&a_clean_ok))
                 .then_with(|| b_box_local.cmp(&a_box_local))
-                .then_with(|| b_box_url.cmp(&a_box_url))
+                .then_with(|| b_good_url.cmp(&a_good_url))
                 .then_with(|| b_desc.cmp(&a_desc))
                 .then_with(|| {
                     region_priority(&canonical_region(b.region.as_deref()))
@@ -159,7 +371,19 @@ pub fn deduplicate_rom_entries(entries: Vec<RomEntry>) -> Vec<RomEntry> {
             if best.boxart_local.is_none() {
                 best.boxart_local = other.boxart_local;
             }
-            if best.boxart_url.is_none() {
+            let best_url_weak = best
+                .boxart_url
+                .as_deref()
+                .map(|u| u.is_empty() || u.contains("dl.vimm.net"))
+                .unwrap_or(true);
+            let other_url_good = other
+                .boxart_url
+                .as_deref()
+                .map(|u| !u.is_empty() && !u.contains("dl.vimm.net"))
+                .unwrap_or(false);
+            if best_url_weak && other_url_good {
+                best.boxart_url = other.boxart_url;
+            } else if best.boxart_url.is_none() {
                 best.boxart_url = other.boxart_url;
             }
             if best.screenshot_local.is_none() {
@@ -564,17 +788,90 @@ pub fn get_rom_by_local_path(conn: &Connection, path: &str) -> Result<Option<Rom
     Ok(row)
 }
 
-/// Busca ROMs locales/cacheadas con filtros dinámicos.
-pub fn query_roms(conn: &Connection, filter: &SearchQuery) -> Result<Vec<RomEntry>> {
+/// Ordena una lista ya deduplicada según `sort_by` y la relevancia del texto buscado.
+pub fn sort_rom_entries(entries: &mut [RomEntry], filter: &SearchQuery) {
+    let q_norm = strip_latin_diacritics(filter.text.trim()).to_lowercase();
+    let sort_mode = filter.sort_by.as_deref().unwrap_or("title_asc");
+
+    let sort_key = |r: &RomEntry| -> String {
+        strip_latin_diacritics(&r.clean_title).to_lowercase()
+    };
+
+    let text_rank = |r: &RomEntry| -> u8 {
+        if q_norm.is_empty() {
+            return 2;
+        }
+        let k = sort_key(r);
+        if k == q_norm {
+            0
+        } else if k.starts_with(&q_norm) {
+            1
+        } else {
+            2
+        }
+    };
+
+    entries.sort_by(|a, b| match sort_mode {
+        "title_desc" => text_rank(a)
+            .cmp(&text_rank(b))
+            .then_with(|| sort_key(b).cmp(&sort_key(a))),
+        "year_desc" => text_rank(a)
+            .cmp(&text_rank(b))
+            .then_with(|| b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0)))
+            .then_with(|| sort_key(a).cmp(&sort_key(b))),
+        "local_first" => {
+            let al = a.local_path.as_deref().is_some_and(|s| !s.is_empty());
+            let bl = b.local_path.as_deref().is_some_and(|s| !s.is_empty());
+            bl.cmp(&al)
+                .then_with(|| b.is_favorite.cmp(&a.is_favorite))
+                .then_with(|| text_rank(a).cmp(&text_rank(b)))
+                .then_with(|| sort_key(a).cmp(&sort_key(b)))
+        }
+        _ => text_rank(a)
+            .cmp(&text_rank(b))
+            .then_with(|| sort_key(a).cmp(&sort_key(b))),
+    });
+}
+
+/// Pagina un vector ya deduplicado y ordenado sin perder el total real.
+pub fn paginate_rom_entries(
+    entries: Vec<RomEntry>,
+    page: usize,
+    page_size: usize,
+) -> PagedRomResults {
+    let ps = page_size.clamp(12, 120);
+    let total = entries.len();
+    let total_pages = if total == 0 { 1 } else { total.div_ceil(ps) };
+    let current_page = page.max(1).min(total_pages);
+    let start = (current_page - 1) * ps;
+    let items = if start < total {
+        entries.into_iter().skip(start).take(ps).collect()
+    } else {
+        Vec::new()
+    };
+    PagedRomResults {
+        items,
+        total,
+        page: current_page,
+        page_size: ps,
+        total_pages,
+    }
+}
+
+/// Busca TODAS las ROMs locales/cacheadas que cumplen los filtros (sin tope artificial de 60),
+/// deduplicadas por juego único y ordenadas limpiamente.
+pub fn query_roms_all(conn: &Connection, filter: &SearchQuery) -> Result<Vec<RomEntry>> {
     let mut sql = String::from("SELECT * FROM roms WHERE 1=1");
     let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
     if !filter.text.trim().is_empty() {
         let like = format!("%{}%", filter.text.trim());
-        sql.push_str(" AND (title LIKE ? OR clean_title LIKE ? OR file_name LIKE ?)");
+        sql.push_str(" AND (title LIKE ? OR clean_title LIKE ? OR file_name LIKE ? OR game_key LIKE ?)");
         values.push(Box::new(like.clone()));
         values.push(Box::new(like.clone()));
         values.push(Box::new(like));
+        let norm_like = format!("%{}%", normalize_match_key(&filter.text));
+        values.push(Box::new(norm_like));
     }
     if let Some(ref c) = filter.console {
         if !c.is_empty() && c != "all" {
@@ -586,12 +883,6 @@ pub fn query_roms(conn: &Connection, filter: &SearchQuery) -> Result<Vec<RomEntr
         if !r.is_empty() && r != "all" {
             sql.push_str(" AND region LIKE ?");
             values.push(Box::new(format!("%{r}%")));
-        }
-    }
-    if let Some(ref l) = filter.language {
-        if !l.is_empty() && l != "all" {
-            sql.push_str(" AND language LIKE ?");
-            values.push(Box::new(format!("%{l}%")));
         }
     }
     if let Some(year) = filter.year {
@@ -617,21 +908,48 @@ pub fn query_roms(conn: &Connection, filter: &SearchQuery) -> Result<Vec<RomEntr
         sql.push_str(" AND is_favorite = 1");
     }
 
-    let limit = filter.limit.unwrap_or(60).min(200);
-    let fetch_lim = (limit * 4).min(800) as i64;
-    sql.push_str(" ORDER BY CASE WHEN local_path IS NOT NULL THEN 0 ELSE 1 END, is_favorite DESC, updated_at DESC LIMIT ?");
-    values.push(Box::new(fetch_lim));
-
     let param_refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|b| b.as_ref()).collect();
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(param_refs.as_slice(), map_rom_row)?;
     let mut raw = Vec::new();
     for r in rows {
-        raw.push(r?);
+        let entry = r?;
+        // Filtrado de idioma sobre códigos normalizados (soporta tags implícitos por región/archivo)
+        if let Some(ref lang_filter) = filter.language {
+            if !lang_filter.is_empty() && lang_filter != "all" {
+                let langs = extract_normalized_languages(
+                    entry.language.as_deref(),
+                    entry.region.as_deref(),
+                    &entry.title,
+                    &entry.file_name,
+                );
+                if !langs.iter().any(|l| l.eq_ignore_ascii_case(lang_filter)) {
+                    continue;
+                }
+            }
+        }
+        raw.push(entry);
     }
+
     let mut dedup = deduplicate_rom_entries(raw);
-    dedup.truncate(limit);
+    sort_rom_entries(&mut dedup, filter);
     Ok(dedup)
+}
+
+/// Busca ROMs locales/cacheadas con filtros dinámicos y paginación real.
+pub fn query_roms_paged(conn: &Connection, filter: &SearchQuery) -> Result<PagedRomResults> {
+    let all = query_roms_all(conn, filter)?;
+    let page = filter.page.unwrap_or(1);
+    let page_size = filter.page_size.or(filter.limit).unwrap_or(60);
+    Ok(paginate_rom_entries(all, page, page_size))
+}
+
+/// Busca ROMs locales/cacheadas con filtros dinámicos (wrapper compatible).
+pub fn query_roms(conn: &Connection, filter: &SearchQuery) -> Result<Vec<RomEntry>> {
+    let mut all = query_roms_all(conn, filter)?;
+    let limit = filter.limit.unwrap_or(60).min(200);
+    all.truncate(limit);
+    Ok(all)
 }
 
 pub fn get_recent_roms(conn: &Connection, limit: usize) -> Result<Vec<RomEntry>> {
@@ -792,10 +1110,45 @@ pub fn get_game_variants(
         } else {
             entries.iter().map(|e| e.file_size).find(|&s| s > 0).unwrap_or(0)
         };
-        let best_lang = best
-            .language
-            .clone()
-            .or_else(|| entries.iter().find_map(|e| e.language.clone()));
+
+        // Construir mapa de idiomas disponibles en esta región -> mejor espejo para cada idioma
+        let mut lang_map: BTreeMap<String, &RomEntry> = BTreeMap::new();
+        for e in &entries {
+            let codes = extract_normalized_languages(
+                e.language.as_deref(),
+                e.region.as_deref(),
+                &e.title,
+                &e.file_name,
+            );
+            for code in codes {
+                // `entries` ya viene ordenado del mejor (local / más rápido) al peor
+                lang_map.entry(code).or_insert(e);
+            }
+        }
+        let mut languages: Vec<String> = lang_map.keys().cloned().collect();
+        languages.sort_by(|a, b| language_priority(b).cmp(&language_priority(a)).then_with(|| a.cmp(b)));
+
+        let language_options: Vec<LanguageOption> = languages
+            .iter()
+            .filter_map(|code| {
+                let entry = lang_map.get(code)?;
+                Some(LanguageOption {
+                    code: code.clone(),
+                    label: language_display_name(code).to_string(),
+                    rom_id: entry.id.clone(),
+                    file_name: entry.file_name.clone(),
+                    file_size: if entry.file_size > 0 { entry.file_size } else { best_size },
+                    is_downloaded: entry.local_path.as_deref().is_some_and(|p| !p.is_empty()),
+                    fastest_source: friendly_source_name(&entry.source).to_string(),
+                })
+            })
+            .collect();
+
+        let best_lang = if languages.is_empty() {
+            best.language.clone()
+        } else {
+            Some(languages.join(", "))
+        };
 
         variants.push(RegionVariant {
             region,
@@ -803,6 +1156,8 @@ pub fn get_game_variants(
             file_name: best.file_name.clone(),
             file_size: best_size,
             language: best_lang,
+            languages,
+            language_options,
             is_downloaded: any_downloaded,
             dat_verified: any_verified,
             sources_count,
@@ -1063,10 +1418,10 @@ pub fn list_roms_for_cover_repair(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Actualiza en una sola transacción SQLite las URLs de portada reparadas.
+/// Actualiza en una sola transacción SQLite las URLs de portada reparadas (o limpia 404 con `None`).
 pub fn batch_update_cover_urls(
     conn: &mut Connection,
-    updates: &[(String, String, Option<String>)],
+    updates: &[(String, Option<String>, Option<String>)],
 ) -> Result<usize> {
     if updates.is_empty() {
         return Ok(0);

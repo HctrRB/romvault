@@ -21,7 +21,9 @@ use anyhow::{anyhow, Result};
 use libloading::{Library, Symbol};
 use serde::{Deserialize, Serialize};
 
-use crate::player::cores::{has_dc_bios, prepare_bios_layout_for_core, prepare_rom_for_native_core};
+use crate::config::{AppConfig, EmulationConfig};
+use crate::player::cores::{prepare_bios_layout_for_core, prepare_rom_for_native_core};
+use crate::player::presets::build_native_options;
 
 // ============================================================================
 // Constantes y tipos C ABI de Libretro (libretro.h)
@@ -1197,64 +1199,19 @@ unsafe extern "C" fn cb_input_state(
 }
 
 // ============================================================================
-// Opciones óptimas por núcleo nativo
+// Opciones óptimas por núcleo nativo (perfil general + ajustes individuales)
 // ============================================================================
 
-fn build_core_options(console: &str, core_id: &str, bios_dir: &Path) -> HashMap<String, CString> {
+fn build_core_options(
+    console: &str,
+    core_id: &str,
+    bios_dir: &Path,
+    emulation: &EmulationConfig,
+) -> HashMap<String, CString> {
     let mut map = HashMap::new();
-    let mut set = |k: &str, v: &str| {
+    for (k, v) in build_native_options(console, core_id, bios_dir, emulation) {
         if let Ok(cs) = CString::new(v) {
-            map.insert(k.to_string(), cs);
-        }
-    };
-
-    match core_id {
-        "flycast" => {
-            set("reicast_hle_bios", if has_dc_bios(bios_dir) { "disabled" } else { "enabled" });
-            set("reicast_internal_resolution", "640x480");
-            set("reicast_cable_type", "TV (RGB)");
-            set("reicast_alpha_sorting", "per-triangle (normal)");
-            set("reicast_widescreen_hack", "disabled");
-            set("reicast_threaded_rendering", "enabled");
-            set("reicast_boot_to_bios", "disabled");
-            set("reicast_per_content_vmus", "VMU A1");
-            set("reicast_broadcast", "NTSC");
-            set("reicast_region", "USA");
-        }
-        "pcsx_rearmed" => {
-            set("pcsx_rearmed_bios", "HLE");
-            set("pcsx_rearmed_pad1type", "analog");
-            set("pcsx_rearmed_vibration", "enabled");
-        }
-        "azahar" | "citra" => {
-            for p in ["azahar", "citra"] {
-                set(&format!("{p}_use_hw_renderer"), "enabled");
-                set(&format!("{p}_use_hw_shaders"), "enabled");
-                set(&format!("{p}_use_shader_jit"), "enabled");
-                set(&format!("{p}_resolution_factor"), "1x (Native)");
-                set(&format!("{p}_layout_option"), "Left/Right");
-                set(&format!("{p}_mouse_touchscreen"), "enabled");
-                set(&format!("{p}_use_cpu_jit"), "enabled");
-                set(&format!("{p}_region_value"), "Auto");
-            }
-        }
-        "play" => {
-            set("play_res_factor", "1x");
-        }
-        "pcsx2" => {
-            set("pcsx2_renderer", "OpenGL");
-            set("pcsx2_upscale_multiplier", "1x (Native)");
-            set("pcsx2_fastboot", "enabled");
-            set("pcsx2_bios", "Auto");
-        }
-        "swanstation" => {
-            set("swanstation_GPU_Renderer", "OpenGL");
-            set("swanstation_GPU_ResolutionScale", "2");
-            set("swanstation_GPU_PGXPEnable", "true");
-            set("swanstation_BIOS_PatchFastBoot", "true");
-        }
-        _ => {
-            let _ = console;
+            map.insert(k, cs);
         }
     }
     map
@@ -1422,12 +1379,16 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
         let retro_get_memory_size: unsafe extern "C" fn(c_uint) -> usize =
             csym!(b"retro_get_memory_size\0", unsafe extern "C" fn(c_uint) -> usize);
 
+        let emulation_cfg = AppConfig::load_or_create()
+            .map(|c| c.emulation)
+            .unwrap_or_default();
+
         let mut globals = Box::new(RunnerGlobals {
             system_dir: CString::new(args.bios_dir.to_string_lossy().as_ref())?,
             save_dir: CString::new(console_save_dir.to_string_lossy().as_ref())?,
             core_path_c: CString::new(args.core_path.to_string_lossy().as_ref())?,
             username_c: CString::new("ROMVault")?,
-            options: build_core_options(&args.console, &args.core_id, &args.bios_dir),
+            options: build_core_options(&args.console, &args.core_id, &args.bios_dir, &emulation_cfg),
             pixel_format: RETRO_PIXEL_FORMAT_XRGB8888,
             hw_render: RetroHwRenderCallback::default(),
             hw_enabled: false,
@@ -2323,7 +2284,8 @@ mod tests {
     #[test]
     fn opciones_por_defecto_flycast_usan_hle_sin_bios() {
         let dir = tempfile::tempdir().unwrap();
-        let opts = build_core_options("dreamcast", "flycast", dir.path());
+        let opts = build_core_options("dreamcast", "flycast", dir.path(), &EmulationConfig::default());
         assert_eq!(opts.get("reicast_hle_bios").unwrap().to_str().unwrap(), "enabled");
+        assert_eq!(opts.get("reicast_internal_resolution").unwrap().to_str().unwrap(), "1280x960");
     }
 }

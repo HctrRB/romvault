@@ -1,6 +1,6 @@
 # ROMVault
 
-[![Versión](https://img.shields.io/badge/release-v0.4.0-00d4ff?style=for-the-badge)](https://github.com/HctrRB/romvault/releases/tag/v0.4.0)
+[![Versión](https://img.shields.io/badge/release-v0.4.5-00d4ff?style=for-the-badge)](https://github.com/HctrRB/romvault/releases/tag/v0.4.5)
 [![Licencia](https://img.shields.io/badge/licencia-MIT-emerald?style=for-the-badge)](LICENSE)
 [![Plataforma](https://img.shields.io/badge/Linux-Wayland%20%7C%20X11-16162b?style=for-the-badge)](docs/DESARROLLO.md)
 [![Stack](https://img.shields.io/badge/Tauri%202-Rust%20%2B%20Svelte%205-f59e0b?style=for-the-badge)](docs/ARQUITECTURA.md)
@@ -34,7 +34,9 @@ Todas las consolas arrancan directamente desde ROMVault con vídeo, audio, tecla
 
 - **Todo integrado en un único binario:** los 7 núcleos WASM (incluyendo variantes `-legacy-wasm.data` para WebKitGTK 4.1) y los núcleos Libretro GL nativos se descargan automáticamente bajo demanda en `~/.local/share/romvault/` y pueden precargarse para uso 100% offline desde **Ajustes**.
 - **Audio limpio en WebKitGTK + PipeWire:** política `AutoplayPolicy::Allow` activada en WebKitGTK 4.1 y soporte automático de plugins GStreamer userspace (`~/.local/share/romvault/gst-plugins/`) para evitar errores de `autoaudiosink`, `wavparse` o `deinterleave`.
-- **Interfaz Big Picture / Netflix:** filas por consola, ficha detallada con selector de región y contador de espejos, búsqueda instantánea local (<10 ms) + remota en paralelo, Mi Lista (Continuar jugando, Favoritos, Descargadas) y navegación completa con mando y teclado.
+- **5 perfiles generales de emulación + ajustes por consola:** elige entre **Óptimo HD 2x**, **Steam Deck (800p · 16:10)**, **Fiel al original (1x)**, **Máximo rendimiento** o **Alta definición 3x**, o personaliza individualmente cada una de las 10 consolas (resolución 3D, relación de aspecto, distribución DS/3DS, corrección LCD, audio, idioma y opciones avanzadas Libretro) con aplicación en caliente.
+- **Interfaz bilingüe (Español / English) y experiencia escritorio/portátil pulida:** cambio instantáneo de idioma desde la barra superior o Ajustes, bloqueo nativo de pinch-to-zoom en touchpad Wayland y menú de Ajustes ordenado en 6 secciones lógicas sin duplicados.
+- **Interfaz Big Picture / Netflix con buscador paginado:** filas por consola, buscador paginado y ordenado alfabéticamente sin límite de 60 juegos, ficha detallada con selector de **Región + Idioma** y contador de espejos, Mi Lista (Continuar jugando, Favoritos, Descargadas) y navegación completa con mando y teclado.
 - **Descarga multi-fuente con ranking y fallback automático:** soporte para múltiples fuentes, reanudación HTTP (`Range`), normalización automática por *magic bytes* (`PK\x03\x04`, `7z`, `MComprHD`) para extraer cartuchos desde ZIPs e ignorar archivos basura, y feeds JSON personalizados con bloqueo de ejecutables inseguros.
 - **Verificación y organización No-Intro / Redump:** cálculo de **CRC32**, **MD5** y **SHA1** (incluyendo el archivo interno en ZIPs), renombrado oficial y organización automática en `~/Games/ROMs/{consola}/{región}/`.
 - **Metadatos y portadas:** OpenVGDB SQLite offline, Libretro Thumbnails (sin cuenta), RetroAPI, ScreenScraper.fr, IGDB y TheGamesDB, con caché local servida desde el `PlayerServer` interno.
@@ -44,12 +46,12 @@ Todas las consolas arrancan directamente desde ROMVault con vídeo, audio, tecla
 
 ## Instalación rápida (Linux x86_64)
 
-### Opción A — Binario precompilado (Release v0.4.0)
+### Opción A — Binario precompilado (Release v0.4.5)
 
-Descarga `romvault-0.4.0-linux-x86_64.tar.gz` desde la [página de Releases](https://github.com/HctrRB/romvault/releases/tag/v0.4.0):
+Descarga `romvault-0.4.5-linux-x86_64.tar.gz` desde la [página de Releases](https://github.com/HctrRB/romvault/releases/tag/v0.4.5):
 
 ```bash
-tar -xzf romvault-0.4.0-linux-x86_64.tar.gz
+tar -xzf romvault-0.4.5-linux-x86_64.tar.gz
 install -Dm755 romvault ~/.local/bin/romvault
 romvault
 ```
@@ -121,7 +123,7 @@ chmod +x install.sh
 
 - [Arquitectura técnica](docs/ARQUITECTURA.md) — Backend Rust, `PlayerServer` HTTP/1.1, host Libretro GL embebido y frontend Svelte 5.
 - [Guía de emuladores y BIOS](docs/EMULADORES_Y_BIOS.md) — Detalle por consola, HLE vs BIOS retail y solución de problemas.
-- [Guía de desarrollo y pruebas](docs/DESARROLLO.md) — Compilación, tests unitarios (`55/55`), verificación en vivo y empaquetado.
+- [Guía de desarrollo y pruebas](docs/DESARROLLO.md) — Compilación, tests unitarios (`60/60`), verificación en vivo y empaquetado.
 - [Registro de cambios (CHANGELOG)](CHANGELOG.md) — Notas de parche detalladas por versión.
 - [Licencias de terceros](THIRD_PARTY_LICENSES.md) — Atribuciones completas y aviso legal.
 - [Contribuir](CONTRIBUTING.md) · [Seguridad](SECURITY.md) · [Código de Conducta](CODE_OF_CONDUCT.md).

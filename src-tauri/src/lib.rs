@@ -9,20 +9,21 @@ pub mod player;
 pub mod sources;
 pub mod verify;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, EmulationConfig};
 use crate::consoles::{all_consoles, ConsoleMeta};
 use crate::db::queries::{
     clear_local_rom_file, deduplicate_rom_entries, enrich_rom_with_group, get_downloaded_roms,
     get_downloading_roms, get_favorite_roms, get_game_variants as db_get_game_variants,
     get_library_stats, get_recent_roms, get_rom_by_id, get_roms_by_console, optimize_database,
-    prune_missing_local_files, purge_expired_caches, query_roms,
+    paginate_rom_entries, prune_missing_local_files, purge_expired_caches, query_roms,
+    query_roms_all, recompute_all_game_keys, sort_rom_entries,
     toggle_favorite as db_toggle_favorite, upsert_remote_roms_batch,
 };
 use crate::db::Database;
@@ -43,8 +44,9 @@ use crate::metadata::{
     resolve_rom_cover as run_resolve_rom_cover, BoxartRepairResult,
 };
 use crate::models::{
-    DatSyncResult, DetectedEmulator, DownloadTask, HomeShelf, LibraryStats, RegionVariant,
-    RomEntry, SaveStateInfo, ScanResult, SearchQuery, SourceHealth, VerificationResult,
+    DatSyncResult, DetectedEmulator, DownloadTask, HomeShelf, LibraryStats, PagedRomResults,
+    RegionVariant, RomEntry, SaveStateInfo, ScanResult, SearchQuery, SourceHealth,
+    VerificationResult,
 };
 use crate::player::bios::{
     install_open_source_bios as run_install_open_source_bios, list_bios_status, BiosInstallResult,
@@ -57,9 +59,12 @@ use crate::player::native_host::{
     get_native_session_status, send_native_command, spawn_embedded_native_session,
     stop_native_session, NativeRunArgs, NativeSessionStatus,
 };
+use crate::player::presets::{
+    all_emulation_presets, build_native_options, build_wasm_options, EmulationPresetMeta,
+};
 use crate::player::{
-    build_player_info_for_rom, find_bios_for_console, has_full_nds_bios, precache_all_wasm_cores,
-    start_player_server, PlayerInfo,
+    build_player_info_for_rom, ejs_core_for_console_and_file, find_bios_for_console,
+    has_full_nds_bios, precache_all_wasm_cores, start_player_server, PlayerInfo,
 };
 use crate::sources::archive_org::{new_memory_cache, ArchiveMemoryCache, ArchiveOrgSource};
 use crate::sources::json_feed::{JsonFeedSource, JsonFeedTestResult};
@@ -110,7 +115,7 @@ fn build_search_cache_key(q: &SearchQuery) -> String {
         q.year.map(|y| y.to_string()).unwrap_or_default(),
         q.genre.as_deref().unwrap_or("all").to_lowercase(),
         q.source.as_deref().unwrap_or("all").to_lowercase(),
-        q.limit.unwrap_or(60)
+        q.sort_by.as_deref().unwrap_or("title_asc").to_lowercase()
     )
 }
 
@@ -154,6 +159,36 @@ async fn get_stats(state: State<'_, AppState>) -> Result<LibraryStats, String> {
 #[tauri::command]
 fn get_config(state: State<'_, AppState>) -> AppConfig {
     state.cfg()
+}
+
+#[tauri::command]
+fn get_emulation_presets() -> Vec<EmulationPresetMeta> {
+    all_emulation_presets().to_vec()
+}
+
+#[tauri::command]
+fn get_effective_core_options(
+    state: State<'_, AppState>,
+    console: String,
+    preview_config: Option<EmulationConfig>,
+) -> BTreeMap<String, String> {
+    let emu_cfg = preview_config.unwrap_or_else(|| state.cfg().emulation);
+    let bios_dir = dirs::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join("Games/BIOS");
+    let has_bios = if console == "ds" {
+        has_full_nds_bios(&bios_dir)
+    } else {
+        find_bios_for_console(&bios_dir, &console).is_some()
+    };
+
+    if let Some((wasm_core, _)) = ejs_core_for_console_and_file(&console, "", has_bios) {
+        return build_wasm_options(&console, wasm_core, &emu_cfg);
+    }
+    if let Some(spec) = native_core_for_console(&console, "", &bios_dir) {
+        return build_native_options(&console, spec.core_id, &bios_dir, &emu_cfg);
+    }
+    BTreeMap::new()
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -364,6 +399,243 @@ async fn browse_console_roms(
         .db
         .with_conn(|c| get_roms_by_console(c, &console, lim))
         .map_err(|e| e.to_string())
+}
+
+/// Búsqueda local instantánea paginada en SQLite + cachés RAM precargadas (sin tope de 60).
+#[tauri::command]
+async fn search_local_roms_paged(
+    state: State<'_, AppState>,
+    query: SearchQuery,
+) -> Result<PagedRomResults, String> {
+    let db = state.db.clone();
+    let cfg = state.cfg();
+    let client = state.http_client.clone();
+    let archive_cache = state.archive_cache.clone();
+
+    run_blocking(move || {
+        let mut results = db
+            .with_conn(|c| query_roms_all(c, &query))
+            .map_err(|e| e.to_string())?;
+
+        if !query.only_local && !query.only_favorites {
+            let source_filter = query.source.as_deref().unwrap_or("all");
+            let mut ram_hits = Vec::new();
+            if source_filter == "all" || source_filter == "archive_org" {
+                let ia = ArchiveOrgSource::with_shared(client.clone(), db.clone(), &cfg, archive_cache);
+                ram_hits.extend(ia.search_memory_cache(&query));
+            }
+            if source_filter == "all" || source_filter == "json_feeds" {
+                let jf = JsonFeedSource::with_client(client, db.clone(), &cfg);
+                ram_hits.extend(jf.search_memory_cache(&query));
+            }
+            if !ram_hits.is_empty() {
+                if let Ok(entries) = db.with_conn_mut(|c| upsert_remote_roms_batch(c, &ram_hits)) {
+                    for entry in entries {
+                        if !results.iter().any(|x| x.id == entry.id) {
+                            results.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut dedup = deduplicate_rom_entries(results);
+        sort_rom_entries(&mut dedup, &query);
+        let page = query.page.unwrap_or(1);
+        let page_size = query.page_size.or(query.limit).unwrap_or(60);
+        Ok(paginate_rom_entries(dedup, page, page_size))
+    })
+    .await
+}
+
+/// Búsqueda paginada combinando biblioteca local SQLite + caché RAM + fuentes remotas en paralelo.
+#[tauri::command]
+async fn search_roms_paged(
+    state: State<'_, AppState>,
+    query: SearchQuery,
+) -> Result<PagedRomResults, String> {
+    let cfg = state.cfg();
+    let page = query.page.unwrap_or(1);
+    let page_size = query.page_size.or(query.limit).unwrap_or(60);
+
+    if query.only_local || query.only_favorites {
+        let all = state
+            .db
+            .with_conn(|c| query_roms_all(c, &query))
+            .map_err(|e| e.to_string())?;
+        return Ok(paginate_rom_entries(all, page, page_size));
+    }
+
+    let cache_key = build_search_cache_key(&query);
+    if !query.text.trim().is_empty() {
+        if let Ok(guard) = state.search_cache.read() {
+            if let Some((ts, cached)) = guard.get(&cache_key) {
+                if ts.elapsed() < SEARCH_CACHE_TTL {
+                    return Ok(paginate_rom_entries(cached.clone(), page, page_size));
+                }
+            }
+        }
+    }
+
+    let mut results = state
+        .db
+        .with_conn(|c| query_roms_all(c, &query))
+        .unwrap_or_default();
+
+    let source_filter = query.source.as_deref().unwrap_or("all");
+
+    // Si no hay texto de búsqueda y ya tenemos catálogo local poblado, paginar al instante sin re-consultar redes
+    if query.text.trim().is_empty() && source_filter == "all" && results.len() >= 24 {
+        return Ok(paginate_rom_entries(results, page, page_size));
+    }
+
+    let run_ia = cfg.sources.enable_archive_org && (source_filter == "all" || source_filter == "archive_org");
+    let run_retro = cfg.sources.enable_retrostic && (source_filter == "all" || source_filter == "retrostic");
+    let run_rf = cfg.sources.enable_romsfun && (source_filter == "all" || source_filter == "romsfun");
+    let run_vimm = cfg.sources.enable_vimm && (source_filter == "all" || source_filter == "vimm");
+    let run_wow = cfg.sources.enable_wowroms && (source_filter == "all" || source_filter == "wowroms");
+    let run_jf = source_filter == "all" || source_filter == "json_feeds";
+    let run_mv = cfg.sources.enable_minerva && (source_filter == "all" || source_filter == "minerva");
+
+    let ia = ArchiveOrgSource::with_shared(
+        state.http_client.clone(),
+        state.db.clone(),
+        &cfg,
+        state.archive_cache.clone(),
+    );
+    let retro = RetrosticSource::new(state.http_client.clone());
+    let rf = RomsFunSource::new(state.http_client.clone());
+    let vimm = VimmSource::new(state.http_client.clone());
+    let wow = WowRomsSource::new(state.http_client.clone());
+    let jf = JsonFeedSource::with_client(state.http_client.clone(), state.db.clone(), &cfg);
+    let mv = MinervaSource::with_client(state.http_client.clone(), &cfg);
+
+    let src_timeout = Duration::from_millis(3500);
+    let (ia_res, retro_res, rf_res, vimm_res, wow_res, jf_res, mv_res) = tokio::join!(
+        async {
+            if run_ia {
+                tokio::time::timeout(src_timeout, ia.search(&query))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if run_retro {
+                tokio::time::timeout(src_timeout, retro.search(&query))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if run_rf {
+                tokio::time::timeout(src_timeout, rf.search(&query))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if run_vimm {
+                tokio::time::timeout(src_timeout, vimm.search(&query))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if run_wow {
+                tokio::time::timeout(src_timeout, wow.search(&query))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if run_jf {
+                tokio::time::timeout(src_timeout, jf.search(&query))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if run_mv {
+                tokio::time::timeout(src_timeout, mv.search(&query))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        }
+    );
+
+    let mut all_remotes = Vec::new();
+    all_remotes.extend(jf_res);
+    all_remotes.extend(retro_res);
+    all_remotes.extend(ia_res);
+    all_remotes.extend(vimm_res);
+    all_remotes.extend(mv_res);
+    all_remotes.extend(rf_res);
+    all_remotes.extend(wow_res);
+
+    if cfg.sources.enable_lolroms
+        && (source_filter == "lolroms"
+            || (source_filter == "all" && results.len() + all_remotes.len() < 12 && !query.text.trim().is_empty()))
+    {
+        let lr = LolRomsSource::with_client(state.http_client.clone(), &cfg);
+        if let Ok(Ok(remotes)) = tokio::time::timeout(src_timeout, lr.search(&query)).await {
+            all_remotes.extend(remotes);
+        }
+    }
+
+    if !all_remotes.is_empty() {
+        if let Ok(entries) = state
+            .db
+            .with_conn_mut(|c| upsert_remote_roms_batch(c, &all_remotes))
+        {
+            for entry in entries {
+                if !results.iter().any(|x| x.id == entry.id) {
+                    results.push(entry);
+                }
+            }
+        }
+    }
+
+    let mut dedup = deduplicate_rom_entries(results);
+    sort_rom_entries(&mut dedup, &query);
+
+    if !query.text.trim().is_empty() && !dedup.is_empty() {
+        if let Ok(mut guard) = state.search_cache.write() {
+            if guard.len() > 128 {
+                guard.retain(|_, (ts, _)| ts.elapsed() < SEARCH_CACHE_TTL);
+            }
+            guard.insert(cache_key, (Instant::now(), dedup.clone()));
+        }
+    }
+
+    Ok(paginate_rom_entries(dedup, page, page_size))
 }
 
 /// Búsqueda local instantánea en SQLite + cachés RAM precargadas (<10 ms, sin red).
@@ -1327,20 +1599,21 @@ pub fn run() {
         indexed_roms: 0,
         message: "Iniciando precarga en segundo plano…".to_string(),
     }));
+    let bg_cfg = cfg.clone();
+    let config_arc = Arc::new(RwLock::new(cfg));
     let player_port = tauri::async_runtime::block_on(start_player_server(
         db.clone(),
         http_client.clone(),
-        &cfg,
+        config_arc.clone(),
     ));
 
-    let bg_cfg = cfg.clone();
     let bg_db = db.clone();
     let bg_client = http_client.clone();
     let bg_archive_cache = archive_cache.clone();
     let bg_preload = preload_status.clone();
 
     let app_state = AppState {
-        config: Arc::new(RwLock::new(cfg)),
+        config: config_arc,
         db,
         downloads,
         http_client,
@@ -1363,12 +1636,39 @@ pub fn run() {
                 #[cfg(target_os = "linux")]
                 {
                     let _ = win.with_webview(|wv| {
+                        use gtk::gdk::{EventType, ModifierType};
+                        use gtk::glib::Propagation;
+                        use gtk::prelude::WidgetExt;
                         use webkit2gtk::{
                             AutoplayPolicy, PolicyDecisionExt, PolicyDecisionType, SettingsExt,
                             WebViewExt, WebsitePolicies,
                         };
                         let inner = wv.inner();
-                        if let Some(settings) = inner.settings() {
+                        // Bloquear zoom nativo (pinch-to-zoom con dos dedos en touchpad Wayland o Ctrl+rueda)
+                        inner.set_zoom_level(1.0);
+                        inner.connect_zoom_level_notify(|view| {
+                            if (view.zoom_level() - 1.0).abs() > 0.001 {
+                                view.set_zoom_level(1.0);
+                            }
+                        });
+                        inner.connect_event(|_widget, ev| {
+                            match ev.event_type() {
+                                EventType::TouchpadPinch => Propagation::Stop,
+                                EventType::Scroll => {
+                                    if ev
+                                        .state()
+                                        .map(|s| s.contains(ModifierType::CONTROL_MASK))
+                                        .unwrap_or(false)
+                                    {
+                                        Propagation::Stop
+                                    } else {
+                                        Propagation::Proceed
+                                    }
+                                }
+                                _ => Propagation::Proceed,
+                            }
+                        });
+                        if let Some(settings) = WebViewExt::settings(&inner) {
                             settings.set_media_playback_requires_user_gesture(false);
                             settings.set_enable_webaudio(true);
                             settings.set_enable_webgl(true);
@@ -1398,22 +1698,42 @@ pub fn run() {
 
                 let mut indexed = 0usize;
 
-                // Mantenimiento ligero en arranque (rutas locales borradas + cachés expiradas > 30d)
-                let _ = bg_db.with_conn(|c| {
+                // Mantenimiento ligero en arranque (normalizar game_keys, rutas locales borradas, cachés expiradas > 30d)
+                let _ = bg_db.with_conn_mut(|c| {
+                    let _ = recompute_all_game_keys(c);
                     let _ = prune_missing_local_files(c);
                     let _ = purge_expired_caches(c, 60 * 60 * 24 * 30);
                     let _ = optimize_database(c);
                     Ok(())
                 });
 
-                // Paso 1: Precargar feeds JSON (FC2 / NullDC / WebRetro / RomGoGetter)
+                // Paso 1: Precargar índices de portadas Libretro PRIMERO en RAM (instantáneo desde SQLite)
                 emit_status(&PreloadStatus {
                     running: true,
                     done: false,
                     completed_steps: 0,
                     total_steps: 3,
                     indexed_roms: 0,
-                    message: "Precargando feeds JSON en memoria…".to_string(),
+                    message: "Cargando índices de portadas Libretro…".to_string(),
+                });
+                let cover_futs = all_consoles().iter().map(|meta| {
+                    let cli = &bg_client;
+                    let d = &bg_db;
+                    let cid = meta.id;
+                    async move {
+                        let _ = crate::metadata::libretro_thumbs::ensure_console_index(cli, d, cid).await;
+                    }
+                });
+                futures_util::future::join_all(cover_futs).await;
+
+                // Paso 2: Precargar feeds JSON y colecciones Archive.org con índices de portadas ya activos
+                emit_status(&PreloadStatus {
+                    running: true,
+                    done: false,
+                    completed_steps: 1,
+                    total_steps: 3,
+                    indexed_roms: 0,
+                    message: "Precargando feeds JSON y colecciones Archive.org…".to_string(),
                 });
                 let jf = JsonFeedSource::with_client(bg_client.clone(), bg_db.clone(), &bg_cfg);
                 let jf_seed = jf.warmup_all_feeds(35).await;
@@ -1422,16 +1742,6 @@ pub fn run() {
                         indexed += inserted.len();
                     }
                 }
-
-                // Paso 2: Precargar colecciones Archive.org de las 10 consolas en RAM + SQLite
-                emit_status(&PreloadStatus {
-                    running: true,
-                    done: false,
-                    completed_steps: 1,
-                    total_steps: 3,
-                    indexed_roms: indexed,
-                    message: "Precargando colecciones Archive.org…".to_string(),
-                });
                 if bg_cfg.sources.enable_archive_org {
                     let ia = ArchiveOrgSource::with_shared(
                         bg_client.clone(),
@@ -1447,24 +1757,16 @@ pub fn run() {
                     }
                 }
 
-                // Paso 3: Precargar índices de portadas Libretro en RAM
+                // Paso 3: Auditar y reparar automáticamente portadas 404/hotlink bloqueadas
                 emit_status(&PreloadStatus {
                     running: true,
                     done: false,
                     completed_steps: 2,
                     total_steps: 3,
                     indexed_roms: indexed,
-                    message: "Precargando índices de portadas…".to_string(),
+                    message: "Auditando y reparando portadas…".to_string(),
                 });
-                let cover_futs = all_consoles().iter().map(|meta| {
-                    let cli = &bg_client;
-                    let d = &bg_db;
-                    let cid = meta.id;
-                    async move {
-                        let _ = crate::metadata::libretro_thumbs::ensure_console_index(cli, d, cid).await;
-                    }
-                });
-                futures_util::future::join_all(cover_futs).await;
+                let _ = run_repair_all_boxarts(&bg_client, &bg_db).await;
 
                 emit_status(&PreloadStatus {
                     running: false,
@@ -1481,11 +1783,15 @@ pub fn run() {
             get_consoles,
             get_stats,
             get_config,
+            get_emulation_presets,
+            get_effective_core_options,
             save_config,
             get_home_shelves,
             browse_console_roms,
             search_local_roms,
+            search_local_roms_paged,
             search_roms,
+            search_roms_paged,
             get_preload_status,
             get_rom_detail,
             get_game_variants,

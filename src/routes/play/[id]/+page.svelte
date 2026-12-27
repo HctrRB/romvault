@@ -13,6 +13,7 @@
 		type RomEntry
 	} from '$lib/stores/api';
 	import { downloadsState, refreshDownloads } from '$lib/stores/downloads.svelte';
+	import { t } from '$lib/stores/i18n.svelte';
 	import { addToast } from '$lib/stores/library.svelte';
 
 	let rom = $state<RomEntry | null>(null);
@@ -112,7 +113,7 @@
 			await api.nativePlayerCommand(cmd);
 			if (cmd === 'QUIT') {
 				nativeRunning = false;
-				nativeStatusMsg = 'Sesión detenida';
+				nativeStatusMsg = t('player.sessionStopped');
 			}
 		} catch (e) {
 			addToast(String(e), 'error');
@@ -165,7 +166,7 @@
 			return;
 		}
 		iframeEl?.contentWindow?.postMessage({ type: 'romvault:save-state' }, '*');
-		addToast('Guardando estado…', 'info');
+		addToast(t('player.savingState'), 'info');
 	}
 
 	function sendLoadState() {
@@ -174,12 +175,12 @@
 			return;
 		}
 		iframeEl?.contentWindow?.postMessage({ type: 'romvault:load-state' }, '*');
-		addToast('Cargando último estado…', 'info');
+		addToast(t('player.loadingState'), 'info');
 	}
 
 	function sendSaveSram() {
 		iframeEl?.contentWindow?.postMessage({ type: 'romvault:save-sram' }, '*');
-		addToast('Guardando partida SRAM…', 'info');
+		addToast(t('player.savingSram'), 'info');
 	}
 
 	function reloadPlayer() {
@@ -189,7 +190,7 @@
 		}
 		playerError = null;
 		gameStarted = false;
-		playerStatusText = 'Reiniciando núcleo…';
+		playerStatusText = t('player.restartingCore');
 		iframeSlow = false;
 		iframeKey += 1;
 	}
@@ -205,7 +206,7 @@
 				await api.enqueueDownload(rom.id);
 			}
 			await refreshDownloads();
-			addToast('Reintentando descarga…', 'info');
+			addToast(t('player.retryingDl'), 'info');
 		} catch (e) {
 			addToast(String(e), 'error');
 		}
@@ -242,9 +243,9 @@
 		const onMsg = (ev: MessageEvent) => {
 			const data = ev.data;
 			if (!data?.type) return;
-			if (data.type === 'romvault:state-saved') addToast('Estado guardado en ~/Games/States/romvault/', 'success');
-			if (data.type === 'romvault:state-loaded') addToast('Estado restaurado', 'success');
-			if (data.type === 'romvault:sram-saved') addToast('Partida guardada en ~/Games/Saves/romvault/', 'success');
+			if (data.type === 'romvault:state-saved') addToast(t('player.stateSaved'), 'success');
+			if (data.type === 'romvault:state-loaded') addToast(t('player.stateLoaded'), 'success');
+			if (data.type === 'romvault:sram-saved') addToast(t('player.sramSaved'), 'success');
 			if (data.type === 'romvault:player-status') playerStatusText = data.status;
 			if (data.type === 'romvault:game-started') {
 				gameStarted = true;
@@ -286,7 +287,7 @@
 			} else if (ev.event === 'exited') {
 				nativeRunning = false;
 				nativeStarting = false;
-				nativeStatusMsg = 'Sesión finalizada (partida SRAM guardada)';
+				nativeStatusMsg = t('player.sessionEnded');
 			}
 		})
 			.then((fn) => {
@@ -325,7 +326,7 @@
 				class="flex items-center gap-2 rounded-full border border-white/15 bg-black/85 px-4 py-2 text-sm font-bold text-white transition hover:bg-white hover:text-slate-950"
 			>
 				<Icon name="chevron-left" size={18} />
-				<span>Salir</span>
+				<span>{t('player.exit')}</span>
 			</button>
 			{#if rom && info}
 				<div class="hidden sm:block">
@@ -343,7 +344,7 @@
 						onclick={sendSaveState}
 						class="rounded-full border border-white/15 bg-black/85 px-3.5 py-2 text-xs font-bold text-white hover:bg-[#00d4ff] hover:text-slate-950"
 					>
-						Guardar estado
+						{t('player.saveState')}
 					</button>
 					{#if info.engine_type === 'wasm'}
 						<button
@@ -351,7 +352,7 @@
 							onclick={sendSaveSram}
 							class="rounded-full border border-white/15 bg-black/60 px-3.5 py-2 text-xs font-bold text-white hover:bg-[#00d4ff] hover:text-slate-950"
 						>
-							Guardar SRAM
+							{t('player.saveSram')}
 						</button>
 					{/if}
 					<button
@@ -359,7 +360,7 @@
 						onclick={sendLoadState}
 						class="rounded-full border border-white/15 bg-black/60 px-3.5 py-2 text-xs font-bold text-white hover:bg-[#00d4ff] hover:text-slate-950"
 					>
-						Cargar estado
+						{t('player.loadState')}
 					</button>
 				{/if}
 				<button
@@ -367,7 +368,7 @@
 					onclick={reloadPlayer}
 					class="rounded-full border border-white/15 bg-black/60 px-3.5 py-2 text-xs font-bold text-white hover:bg-white/20"
 				>
-					{info.engine_type === 'native' ? 'Reiniciar motor' : 'Recargar'}
+					{info.engine_type === 'native' ? t('player.restartEngine') : t('player.reload')}
 				</button>
 			</div>
 		{/if}
@@ -376,13 +377,13 @@
 	{#if loading}
 		<div class="flex flex-1 flex-col items-center justify-center gap-4">
 			<div class="h-12 w-12 animate-spin rounded-full border-4 border-[#00d4ff]/20 border-t-[#00d4ff]"></div>
-			<p class="text-sm font-semibold text-slate-300">Preparando motor integrado…</p>
+			<p class="text-sm font-semibold text-slate-300">{t('player.preparing')}</p>
 		</div>
 	{:else if error}
 		<div class="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
-			<p class="text-xl font-black text-rose-300">No se pudo iniciar el juego</p>
+			<p class="text-xl font-black text-rose-300">{t('player.cannotStart')}</p>
 			<p class="max-w-md text-sm text-slate-400">{error}</p>
-			<button onclick={() => goto('/')} class="rounded-xl bg-white px-6 py-3 text-sm font-black text-slate-950">Volver al inicio</button>
+			<button onclick={() => goto('/')} class="rounded-xl bg-white px-6 py-3 text-sm font-black text-slate-950">{t('player.backHome')}</button>
 		</div>
 	{:else if info && !info.is_downloaded}
 		<!-- Pantalla cine de auto-descarga antes de arrancar -->
@@ -395,13 +396,13 @@
 					<h1 class="text-2xl font-black text-white">{rom?.clean_title}</h1>
 					<p class="mt-1 text-sm {dlTask?.status === 'error' ? 'text-rose-300' : 'text-slate-300'}">
 						{#if dlTask?.status === 'error'}
-							Error al descargar: {dlTask.error_message ?? 'No se pudo completar la descarga'}
+							{t('player.dlError', { msg: dlTask.error_message ?? 'Error' })}
 						{:else if dlTask?.status === 'paused'}
-							Descarga pausada: {dlTask.error_message ?? 'Pulsa Reanudar para continuar'}
+							{t('player.dlPaused', { msg: dlTask.error_message ?? '' })}
 						{:else if dlTask?.status === 'verifying'}
-							Verificando hashes y preparando motor…
+							{t('player.dlVerifying')}
 						{:else}
-							Descargando para reproducir al instante dentro de ROMVault…
+							{t('player.dlInstant')}
 						{/if}
 					</p>
 				</div>
@@ -429,14 +430,14 @@
 							onclick={retryCurrentDownload}
 							class="rounded-xl bg-[#00d4ff] px-5 py-2.5 text-sm font-extrabold text-slate-950 hover:bg-[#38bdf8]"
 						>
-							{dlTask.status === 'paused' ? 'Reanudar descarga' : 'Reintentar descarga'}
+							{dlTask.status === 'paused' ? t('player.resumeDl') : t('player.retryDl')}
 						</button>
 						<button
 							type="button"
 							onclick={() => (window.history.length > 1 ? window.history.back() : goto('/'))}
 							class="rounded-xl border border-white/15 bg-white/10 px-5 py-2.5 text-sm font-bold text-white hover:bg-white/20"
 						>
-							Volver
+							{t('detail.back')}
 						</button>
 					</div>
 				{/if}
@@ -447,20 +448,20 @@
 		<div class="relative h-full w-full">
 			{#if info.needs_bios_warning}
 				<div class="absolute inset-x-6 top-16 z-40 rounded-xl border border-amber-400/40 bg-[#1a1622]/95 px-4 py-2.5 text-xs text-amber-200 shadow-lg">
-					<strong>Aviso BIOS:</strong> {info.needs_bios_warning}
+					<strong>{t('player.biosWarning')}</strong> {info.needs_bios_warning}
 				</div>
 			{/if}
 
 			{#if playerError}
 				<div class="absolute inset-0 z-40 flex flex-col items-center justify-center gap-4 bg-[#07080f]/95 px-6 text-center">
-					<p class="text-xl font-black text-rose-300">Error al iniciar {info.engine_label}</p>
+					<p class="text-xl font-black text-rose-300">{t('player.startError', { engine: info.engine_label })}</p>
 					<p class="max-w-lg text-sm text-slate-300">{playerError}</p>
 					<div class="flex flex-wrap items-center justify-center gap-3">
 						<button type="button" onclick={reloadPlayer} class="rounded-xl bg-[#00d4ff] px-5 py-2.5 text-sm font-extrabold text-slate-950 hover:bg-[#38bdf8]">
-							Reintentar
+							{t('downloads.retry')}
 						</button>
 						<button type="button" onclick={() => goto('/')} class="rounded-xl border border-white/15 bg-white/10 px-5 py-2.5 text-sm font-bold text-white hover:bg-white/20">
-							Volver
+							{t('detail.back')}
 						</button>
 					</div>
 				</div>
@@ -488,13 +489,13 @@
 
 			{#if iframeSlow && !playerError}
 				<div class="absolute bottom-5 right-5 z-40 flex items-center gap-3 rounded-2xl border border-amber-400/40 bg-[#121426] px-4 py-3 text-xs text-slate-200 shadow-xl">
-					<span>El núcleo WASM está tardando en cargar.</span>
+					<span>{t('player.slowCore')}</span>
 					<button
 						type="button"
 						onclick={reloadPlayer}
 						class="rounded-lg bg-[#00d4ff] px-3 py-1.5 font-extrabold text-slate-950 hover:bg-[#38bdf8]"
 					>
-						Reintentar
+						{t('downloads.retry')}
 					</button>
 				</div>
 			{/if}
@@ -529,28 +530,28 @@
 						onclick={() => sendNativeCmd('SAVE_STATE')}
 						class="rounded-2xl bg-[#00d4ff] px-5 py-3 text-sm font-extrabold text-slate-950 hover:bg-[#38bdf8]"
 					>
-						Guardar estado (F5)
+						{t('player.saveStateKey')}
 					</button>
 					<button
 						type="button"
 						onclick={() => sendNativeCmd('LOAD_STATE')}
 						class="rounded-2xl border border-white/15 bg-white/10 px-5 py-3 text-sm font-bold text-white hover:bg-white/20"
 					>
-						Cargar estado (F7)
+						{t('player.loadStateKey')}
 					</button>
 					<button
 						type="button"
 						onclick={() => sendNativeCmd('TOGGLE_FULLSCREEN')}
 						class="rounded-2xl border border-white/15 bg-white/10 px-5 py-3 text-sm font-bold text-white hover:bg-white/20"
 					>
-						Pantalla completa (F11)
+						{t('player.fullscreenKey')}
 					</button>
 					<button
 						type="button"
 						onclick={() => sendNativeCmd('QUIT')}
 						class="rounded-2xl border border-rose-400/35 bg-rose-500/15 px-5 py-3 text-sm font-bold text-rose-200 hover:bg-rose-500/30"
 					>
-						Detener (Esc)
+						{t('player.stopKey')}
 					</button>
 				{:else}
 					<button
@@ -560,15 +561,15 @@
 						class="flex items-center gap-2 rounded-2xl bg-white px-7 py-3.5 text-base font-black text-slate-950 hover:bg-[#00d4ff] disabled:opacity-60"
 					>
 						<Icon name="play" size={20} />
-						<span>{nativeStarting ? 'Iniciando motor integrado…' : 'Iniciar / Reabrir juego'}</span>
+						<span>{nativeStarting ? t('player.startingEngine') : t('player.launchGame')}</span>
 					</button>
 				{/if}
 			</div>
 
 			<div class="max-w-2xl rounded-2xl border border-white/10 bg-[#121426] px-5 py-3.5 text-xs text-slate-300">
-				<div class="font-bold text-white">Controles integrados (Teclado, Mando automático y Táctil 3DS con ratón)</div>
+				<div class="font-bold text-white">{t('player.controlsTitle')}</div>
 				<p class="mt-1 leading-relaxed text-slate-400">
-					Stick: <code>WASD</code> · Cruceta: <code>Flechas</code> · Botones: <code>Z/X/U/I</code> · L/R: <code>Q/E</code> · Start/Select: <code>Enter / Shift Der.</code> · Guardar/Cargar: <code>F5 / F7</code> · Pantalla completa: <code>F11</code> · Salir: <code>Esc</code> (o <code>Select+Start</code> en mando).
+					{t('player.controlsBody')}
 				</p>
 			</div>
 		</div>
@@ -585,7 +586,7 @@
 				onclick={launchNativeFallback}
 				class="flex items-center gap-2 rounded-2xl bg-white px-7 py-3.5 text-base font-black text-slate-950 hover:bg-[#00d4ff]"
 			>
-				<Icon name="play" size={20} /> Reintentar
+				<Icon name="play" size={20} /> {t('downloads.retry')}
 			</button>
 		</div>
 	{/if}

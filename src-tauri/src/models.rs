@@ -45,6 +45,18 @@ pub struct RomEntry {
     pub sources_count: usize,
 }
 
+/// Opción específica de idioma disponible dentro de una variante regional.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanguageOption {
+    pub code: String,
+    pub label: String,
+    pub rom_id: String,
+    pub file_name: String,
+    pub file_size: i64,
+    pub is_downloaded: bool,
+    pub fastest_source: String,
+}
+
 /// Variante regional agrupada dentro de una misma ficha de juego.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegionVariant {
@@ -53,10 +65,24 @@ pub struct RegionVariant {
     pub file_name: String,
     pub file_size: i64,
     pub language: Option<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub language_options: Vec<LanguageOption>,
     pub is_downloaded: bool,
     pub dat_verified: bool,
     pub sources_count: usize,
     pub fastest_source: String,
+}
+
+/// Resultado paginado del buscador (sin tope artificial de 60 resultados).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PagedRomResults {
+    pub items: Vec<RomEntry>,
+    pub total: usize,
+    pub page: usize,
+    pub page_size: usize,
+    pub total_pages: usize,
 }
 
 /// Estado de una descarga en la cola persistente.
@@ -97,6 +123,9 @@ pub struct SearchQuery {
     pub only_local: bool,
     pub only_favorites: bool,
     pub limit: Option<usize>,
+    pub page: Option<usize>,
+    pub page_size: Option<usize>,
+    pub sort_by: Option<String>,
 }
 
 /// ROM remota devuelta por una implementación de `RomSource`.

@@ -53,7 +53,12 @@ async fn precachea_7_cores_wasm_y_verifica_player_real() {
     std::fs::copy(&db_path, &copy_db_path).unwrap();
     let db = Database::open(&copy_db_path).unwrap();
 
-    let port = start_player_server(db, client, &cfg).await;
+    let port = start_player_server(
+        db,
+        client,
+        std::sync::Arc::new(std::sync::RwLock::new(cfg.clone())),
+    )
+    .await;
     assert!(port > 0, "PlayerServer debe arrancar en un puerto válido");
 
     // 3. Verificar HEAD y player HTML sobre la ROM PS1 .chd real del usuario

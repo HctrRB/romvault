@@ -373,8 +373,9 @@ pub async fn repair_all_boxarts(client: &Client, db: &Database) -> Result<Boxart
         }
     }
 
-    let mut updates: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut updates: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut still_missing = 0usize;
+    let mut cleared_broken = 0usize;
 
     for (id, console, clean_title, file_name, current_url) in rows {
         let Some(idx) = indices.get(&console) else {
@@ -385,7 +386,9 @@ pub async fn repair_all_boxarts(client: &Client, db: &Database) -> Result<Boxart
         };
 
         let cur = current_url.as_deref().unwrap_or("");
-        let needs_fix = cur.is_empty() || !idx.url_exists(cur);
+        let is_hotlink_blocked = cur.contains("dl.vimm.net");
+        let is_broken_libretro = cur.contains("libretro-thumbnails") && !idx.url_exists(cur);
+        let needs_fix = cur.is_empty() || is_hotlink_blocked || is_broken_libretro;
         if !needs_fix {
             continue;
         }
@@ -393,20 +396,25 @@ pub async fn repair_all_boxarts(client: &Client, db: &Database) -> Result<Boxart
         if let Some(matched) = idx.find_best_match(&file_name, &clean_title) {
             let (new_box, new_snap) = idx.urls_for_name(&matched);
             if new_box != cur {
-                updates.push((id, new_box, Some(new_snap)));
+                updates.push((id, Some(new_box), Some(new_snap)));
             }
         } else {
             still_missing += 1;
+            if is_broken_libretro || is_hotlink_blocked {
+                updates.push((id, None, None));
+                cleared_broken += 1;
+            }
         }
     }
 
     let updated = db.with_conn_mut(|c| batch_update_cover_urls(c, &updates))?;
+    let repaired = updated.saturating_sub(cleared_broken);
     let message = format!(
-        "Portadas revisadas: {checked} · Reparadas: {updated} · Sin coincidencia exacta: {still_missing}"
+        "Portadas revisadas: {checked} · Reparadas: {repaired} · Enlaces 404 limpiados: {cleared_broken} · Sin portada en índice: {still_missing}"
     );
     Ok(BoxartRepairResult {
         checked,
-        updated,
+        updated: repaired,
         still_missing,
         message,
     })

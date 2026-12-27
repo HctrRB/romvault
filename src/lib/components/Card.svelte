@@ -4,6 +4,7 @@
 	import Icon from './Icon.svelte';
 	import { api, resolveMediaSrc, formatBytes, INTEGRATED_CONSOLES, type RomEntry } from '$lib/stores/api';
 	import { findDownloadForRom, refreshDownloads, toggleDrawer } from '$lib/stores/downloads.svelte';
+	import { t, translateDownloadStatus } from '$lib/stores/i18n.svelte';
 	import { addToast, consoleMetaById, libraryState, queueCoverRepair, updateRomInShelves } from '$lib/stores/library.svelte';
 
 	interface Props {
@@ -76,7 +77,7 @@
 			await api.enqueueDownload(rom.id);
 			await refreshDownloads();
 			toggleDrawer(true);
-			addToast(`Descargando: ${rom.clean_title}`, 'success');
+			addToast(t('card.downloadingToast', { title: rom.clean_title }), 'success');
 		} catch (e) {
 			addToast(String(e), 'error');
 		}
@@ -87,7 +88,7 @@
 		try {
 			const fav = await api.toggleFavorite(rom.id);
 			updateRomInShelves({ ...rom, is_favorite: fav });
-			addToast(fav ? 'Añadida a Mi Lista' : 'Quitada de Mi Lista', 'info');
+			addToast(fav ? t('card.addedFav') : t('card.removedFav'), 'info');
 		} catch (e) {
 			addToast(String(e), 'error');
 		}
@@ -149,15 +150,15 @@
 			<div class="flex items-center gap-1">
 				{#if rom.local_path}
 					<span class="rounded-md bg-emerald-500 px-1.5 py-0.5 text-[9px] font-black uppercase text-slate-950">
-						Listo
+						{t('card.ready')}
 					</span>
 				{:else if isIntegratedReady}
 					<span class="rounded-md bg-[#090a14]/90 px-1.5 py-0.5 text-[9px] font-extrabold uppercase text-[#00d4ff]">
-						Integrado
+						{t('card.integrated')}
 					</span>
 				{/if}
 				{#if rom.dat_verified}
-					<span class="flex h-6 w-6 items-center justify-center rounded-md bg-[#090a14]/90 text-emerald-300" title="Verificada DAT">
+					<span class="flex h-6 w-6 items-center justify-center rounded-md bg-[#090a14]/90 text-emerald-300" title={t('card.verifiedDat')}>
 						<Icon name="shield-check" size={13} />
 					</span>
 				{/if}
@@ -172,14 +173,14 @@
 				class="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-white py-2 text-xs font-black text-slate-950 hover:bg-[#00d4ff]"
 			>
 				<Icon name="play" size={13} />
-				<span>Jugar</span>
+				<span>{t('card.play')}</span>
 			</button>
 			{#if !rom.local_path}
 				<button
 					type="button"
 					onclick={quickDownload}
 					class="flex h-8 w-8 items-center justify-center rounded-xl bg-[#090a14]/92 text-white hover:bg-[#00d4ff] hover:text-slate-950"
-					title="Descargar"
+					title={t('card.download')}
 				>
 					<Icon name="download" size={14} />
 				</button>
@@ -188,7 +189,7 @@
 				type="button"
 				onclick={quickFav}
 				class="flex h-8 w-8 items-center justify-center rounded-xl bg-[#090a14]/92 {rom.is_favorite ? 'text-rose-400' : 'text-white hover:text-rose-300'}"
-				title="Mi Lista"
+				title={t('card.myList')}
 			>
 				<Icon name={rom.is_favorite ? 'heart-filled' : 'heart'} size={14} />
 			</button>
@@ -197,7 +198,7 @@
 		{#if dlTask}
 			<div class="absolute inset-x-2.5 bottom-2.5 rounded-xl bg-[#090a14]/95 p-2">
 				<div class="mb-1 flex items-center justify-between text-[10px] font-bold text-[#00d4ff]">
-					<span>{dlTask.status === 'verifying' ? 'Verificando…' : dlTask.status === 'paused' ? 'Pausada' : 'Descargando…'}</span>
+					<span>{translateDownloadStatus(dlTask.status)}</span>
 					<span>{dlTask.progress_pct.toFixed(0)}%</span>
 				</div>
 				<div class="h-1.5 overflow-hidden rounded-full bg-white/15">
@@ -214,7 +215,7 @@
 		<div class="flex items-center justify-between gap-2 text-[11px] font-medium text-slate-400">
 			<span class="truncate">
 				{#if rom.available_regions && rom.available_regions.length > 1}
-					{rom.available_regions.length} regiones
+					{t('home.regionsCount', { count: rom.available_regions.length })}
 				{:else}
 					{rom.region ?? 'Global'}
 				{/if}

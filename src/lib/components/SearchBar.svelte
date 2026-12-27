@@ -1,6 +1,7 @@
 <script lang="ts">
 	import Icon from './Icon.svelte';
 	import type { ConsoleMeta, SearchQuery } from '$lib/stores/api';
+	import { t } from '$lib/stores/i18n.svelte';
 
 	interface Props {
 		consoles: ConsoleMeta[];
@@ -51,7 +52,7 @@
 				oninput={() => onInput?.({ ...query })}
 				onfocus={() => (showSuggestions = true)}
 				onblur={() => setTimeout(() => (showSuggestions = false), 180)}
-				placeholder="Buscar juego (ej: Chrono Trigger, Mario Kart, Metal Gear, Pokemon…)"
+				placeholder={t('search.placeholder')}
 				class="w-full rounded-2xl border border-white/10 bg-[#0f1022] py-3.5 pl-12 pr-4 text-base text-white placeholder-slate-500 outline-none transition focus:border-[#00d4ff] focus:ring-2 focus:ring-[#00d4ff]/25"
 			/>
 
@@ -78,17 +79,17 @@
 			class="bp-focusable flex items-center justify-center gap-2 rounded-2xl bg-[#00d4ff] px-7 py-3.5 text-base font-extrabold text-slate-950 shadow-lg shadow-[#00d4ff]/25 transition hover:bg-[#38bdf8] disabled:opacity-60"
 		>
 			<Icon name="search" size={19} />
-			<span>{loading ? 'Buscando…' : 'Buscar'}</span>
+			<span>{loading ? t('search.searching') : t('search.button')}</span>
 		</button>
 	</div>
 
-	<div class="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
+	<div class="grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-7">
 		<select
 			bind:value={query.console}
 			onchange={() => submit()}
 			class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-medium text-slate-200 outline-none focus:border-[#00d4ff]"
 		>
-			<option value="all">Todas las consolas</option>
+			<option value="all">{t('search.allConsoles')}</option>
 			{#each consoles as c}
 				<option value={c.id}>{c.name}</option>
 			{/each}
@@ -99,7 +100,7 @@
 			onchange={() => submit()}
 			class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-medium text-slate-200 outline-none focus:border-[#00d4ff]"
 		>
-			<option value="all">Cualquier región</option>
+			<option value="all">{t('search.anyRegion')}</option>
 			{#each regions as r}
 				<option value={r}>{r}</option>
 			{/each}
@@ -110,16 +111,27 @@
 			onchange={() => submit()}
 			class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-medium text-slate-200 outline-none focus:border-[#00d4ff]"
 		>
-			<option value="all">Cualquier idioma</option>
+			<option value="all">{t('search.anyLanguage')}</option>
 			{#each languages as l}
 				<option value={l}>{l}</option>
 			{/each}
 		</select>
 
+		<select
+			bind:value={query.sort_by}
+			onchange={() => submit()}
+			class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-medium text-slate-200 outline-none focus:border-[#00d4ff]"
+		>
+			<option value="title_asc">{t('search.sortAZ')}</option>
+			<option value="title_desc">{t('search.sortZA')}</option>
+			<option value="year_desc">{t('search.sortYear')}</option>
+			<option value="local_first">{t('search.sortLocal')}</option>
+		</select>
+
 		<input
 			type="number"
 			bind:value={query.year}
-			placeholder="Año (ej. 1995)"
+			placeholder={t('search.yearPlaceholder')}
 			min="1980"
 			max="2026"
 			class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-medium text-slate-200 placeholder-slate-500 outline-none focus:border-[#00d4ff]"
@@ -131,13 +143,13 @@
 			class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-medium text-slate-200 outline-none focus:border-[#00d4ff]"
 		>
 			{#each sources as s}
-				<option value={s.id}>{s.label}</option>
+				<option value={s.id}>{s.id === 'all' ? t('search.sourceAuto') : s.label}</option>
 			{/each}
 		</select>
 
 		<label class="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-semibold text-slate-200 hover:border-[#00d4ff]/50">
 			<input type="checkbox" bind:checked={query.only_local} onchange={() => submit()} class="accent-[#00d4ff]" />
-			<span>Solo locales</span>
+			<span>{t('search.onlyLocal')}</span>
 		</label>
 	</div>
 </form>

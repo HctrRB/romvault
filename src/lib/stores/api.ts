@@ -59,16 +59,36 @@ export interface RomEntry {
 	sources_count?: number;
 }
 
+export interface LanguageOption {
+	code: string;
+	label: string;
+	rom_id: string;
+	file_name: string;
+	file_size: number;
+	is_downloaded: boolean;
+	fastest_source: string;
+}
+
 export interface RegionVariant {
 	region: string;
 	primary_rom_id: string;
 	file_name: string;
 	file_size: number;
 	language: string | null;
+	languages: string[];
+	language_options: LanguageOption[];
 	is_downloaded: boolean;
 	dat_verified: boolean;
 	sources_count: number;
 	fastest_source: string;
+}
+
+export interface PagedRomResults {
+	items: RomEntry[];
+	total: number;
+	page: number;
+	page_size: number;
+	total_pages: number;
 }
 
 export interface DownloadTask {
@@ -113,6 +133,9 @@ export interface SearchQuery {
 	only_local?: boolean;
 	only_favorites?: boolean;
 	limit?: number;
+	page?: number;
+	page_size?: number;
+	sort_by?: string;
 }
 
 export interface LibraryStats {
@@ -251,6 +274,29 @@ export interface EmulatorConfig {
 	supports_save_states: boolean;
 }
 
+export interface EmulationPresetMeta {
+	id: string;
+	name: string;
+	badge: string;
+	description: string;
+	highlights: string[];
+}
+
+export interface ConsoleEmulationOverride {
+	resolution_scale?: number | null;
+	aspect_ratio?: string | null;
+	screen_layout?: string | null;
+	color_correction?: boolean | null;
+	audio_quality?: string | null;
+	language?: string | null;
+	custom_options?: Record<string, string>;
+}
+
+export interface EmulationConfig {
+	preset: string;
+	per_console: Record<string, ConsoleEmulationOverride>;
+}
+
 export const WASM_CONSOLES = ['snes', 'n64', 'gba', 'gb', 'gbc', 'ds', 'ps1'];
 export const NATIVE_GL_CONSOLES = ['dreamcast', 'ps2', '3ds'];
 export const INTEGRATED_CONSOLES = [
@@ -384,6 +430,7 @@ export interface AppConfig {
 		auto_organize: boolean;
 	};
 	emulators: Record<string, EmulatorConfig>;
+	emulation: EmulationConfig;
 }
 
 /** Convierte una ruta local en URL HTTP del PlayerServer embebido (evita bloqueos de `.local` en Tauri assetProtocol). */
@@ -435,12 +482,21 @@ export const api = {
 	getConsoles: () => invoke<ConsoleMeta[]>('get_consoles'),
 	getStats: () => invoke<LibraryStats>('get_stats'),
 	getConfig: () => invoke<AppConfig>('get_config'),
+	getEmulationPresets: () => invoke<EmulationPresetMeta[]>('get_emulation_presets'),
+	getEffectiveCoreOptions: (consoleId: string, previewConfig?: EmulationConfig) =>
+		invoke<Record<string, string>>('get_effective_core_options', {
+			console: consoleId,
+			previewConfig: previewConfig ?? null
+		}),
 	saveConfig: (newConfig: AppConfig) => invoke<string>('save_config', { newConfig }),
 	getHomeShelves: () => invoke<HomeShelf[]>('get_home_shelves'),
 	browseConsoleRoms: (consoleId: string, limit?: number) =>
 		invoke<RomEntry[]>('browse_console_roms', { console: consoleId, limit }),
 	searchLocalRoms: (query: SearchQuery) => invoke<RomEntry[]>('search_local_roms', { query }),
+	searchLocalRomsPaged: (query: SearchQuery) =>
+		invoke<PagedRomResults>('search_local_roms_paged', { query }),
 	searchRoms: (query: SearchQuery) => invoke<RomEntry[]>('search_roms', { query }),
+	searchRomsPaged: (query: SearchQuery) => invoke<PagedRomResults>('search_roms_paged', { query }),
 	getPreloadStatus: () => invoke<PreloadStatus>('get_preload_status'),
 	getRomDetail: (romId: string) => invoke<RomEntry>('get_rom_detail', { romId }),
 	getGameVariants: (romId: string) => invoke<RegionVariant[]>('get_game_variants', { romId }),

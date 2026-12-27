@@ -1,6 +1,6 @@
 [package]
 name = "romvault"
-version = "0.4.0"
+version = "0.4.5"
 description = "ROMVault — Gestor, descargador y reproductor integrado de 10 consolas estilo Big Picture para Linux"
 authors = ["ROMVault"]
 license = "MIT"
@@ -50,6 +50,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = "3.1"
+gtk = "0.19"
 
 [dev-dependencies]
 tempfile = "3"

@@ -4,6 +4,7 @@
 	import ShelfRow from '$lib/components/ShelfRow.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import { api, resolveMediaSrc, WASM_CONSOLES, type RomEntry } from '$lib/stores/api';
+	import { t } from '$lib/stores/i18n.svelte';
 	import {
 		addToast,
 		consoleMetaById,
@@ -40,10 +41,22 @@
 		try {
 			const fav = await api.toggleFavorite(rom.id);
 			updateRomInShelves({ ...rom, is_favorite: fav });
-			addToast(fav ? 'Añadida a Mi Lista' : 'Quitada de Mi Lista', 'info');
+			addToast(fav ? t('card.addedFav') : t('card.removedFav'), 'info');
 		} catch (e) {
 			addToast(String(e), 'error');
 		}
+	}
+
+	function shelfTitle(id: string, fallback: string): string {
+		if (id === 'downloading') return t('home.shelf.downloading');
+		if (id === 'recents') return t('home.shelf.recents');
+		return fallback;
+	}
+
+	function shelfSubtitle(id: string, fallback: string | null): string | null {
+		if (id === 'downloading') return t('home.shelf.downloadingSub');
+		if (id === 'recents') return t('home.shelf.recentsSub');
+		return fallback;
 	}
 </script>
 
@@ -66,7 +79,7 @@
 				<div class="flex flex-col gap-5">
 					<div class="flex flex-wrap items-center gap-2">
 						<span class="rounded-md bg-[#e50914] px-2.5 py-0.5 text-[11px] font-black uppercase tracking-widest text-white">
-							Destacado
+							{t('home.featured')}
 						</span>
 						<span
 							class="rounded-md px-2.5 py-0.5 text-xs font-extrabold uppercase tracking-wider"
@@ -76,11 +89,11 @@
 						</span>
 						{#if isWasm}
 							<span class="rounded-md border border-[#00d4ff]/40 bg-[#00d4ff]/15 px-2.5 py-0.5 text-xs font-bold text-[#00d4ff]">
-								Motor WASM integrado
+								{t('home.wasmBadge')}
 							</span>
 						{:else}
 							<span class="rounded-md border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-0.5 text-xs font-bold text-indigo-300">
-								Motor GL integrado
+								{t('home.glBadge')}
 							</span>
 						{/if}
 						{#if hero.region}
@@ -96,7 +109,13 @@
 					</h1>
 
 					<p class="max-w-2xl line-clamp-3 text-base leading-relaxed text-slate-300 lg:text-lg">
-						{hero.description ?? `Disponible en ${hero.available_regions && hero.available_regions.length > 1 ? `${hero.available_regions.length} regiones` : (hero.region ?? 'Global')} con selección automática de la fuente más rápida. Pulsa Jugar ahora para descargar y arrancar dentro de ROMVault.`}
+						{hero.description ??
+							t('home.heroFallbackDesc', {
+								region:
+									hero.available_regions && hero.available_regions.length > 1
+										? t('home.regionsCount', { count: hero.available_regions.length })
+										: (hero.region ?? 'Global')
+							})}
 					</p>
 
 					<div class="flex flex-wrap items-center gap-3 pt-1">
@@ -107,7 +126,7 @@
 							class="bp-focusable flex items-center gap-2.5 rounded-xl bg-white px-8 py-4 text-lg font-black text-slate-950 shadow-2xl transition hover:scale-[1.02] hover:bg-[#00d4ff]"
 						>
 							<Icon name="play" size={22} />
-							<span>{hero.local_path ? 'Jugar ahora' : 'Jugar en un clic'}</span>
+							<span>{hero.local_path ? t('home.playNow') : t('home.playOneClick')}</span>
 						</button>
 
 						<button
@@ -116,7 +135,7 @@
 							onclick={() => openRom(hero)}
 							class="bp-focusable flex items-center gap-2 rounded-xl bg-[#1a1d32]/92 px-7 py-4 text-base font-bold text-white transition hover:bg-[#252946]"
 						>
-							Más información
+							{t('home.moreInfo')}
 						</button>
 
 						<button
@@ -124,7 +143,7 @@
 							data-bp-focus="true"
 							onclick={() => toggleHeroFav(hero)}
 							class="bp-focusable flex h-14 w-14 items-center justify-center rounded-xl border border-white/15 bg-[#151728]/92 transition hover:bg-white/15 {hero.is_favorite ? 'text-rose-400' : 'text-white'}"
-							title="Añadir o quitar de Mi Lista"
+							title={t('home.favTitle')}
 						>
 							<Icon name={hero.is_favorite ? 'heart-filled' : 'heart'} size={22} />
 						</button>
@@ -141,10 +160,10 @@
 
 					{#if libraryState.stats}
 						<div class="flex flex-wrap gap-6 pt-2 text-xs font-semibold text-slate-400">
-							<span><strong class="text-white">{libraryState.stats.total_indexed}</strong> juegos indexados</span>
-							<span><strong class="text-emerald-300">{libraryState.stats.local_count}</strong> listos offline</span>
-							<span><strong class="text-[#00d4ff]">{libraryState.stats.verified_count}</strong> verificados DAT</span>
-							<span><strong class="text-rose-300">{libraryState.stats.favorites_count}</strong> en Mi Lista</span>
+							<span><strong class="text-white">{libraryState.stats.total_indexed}</strong> {t('home.indexed')}</span>
+							<span><strong class="text-emerald-300">{libraryState.stats.local_count}</strong> {t('home.offlineReady')}</span>
+							<span><strong class="text-[#00d4ff]">{libraryState.stats.verified_count}</strong> {t('home.verifiedDat')}</span>
+							<span><strong class="text-rose-300">{libraryState.stats.favorites_count}</strong> {t('home.inMyList')}</span>
 						</div>
 					{/if}
 				</div>
@@ -168,10 +187,10 @@
 			{:else}
 				<div class="max-w-2xl py-16">
 					<h1 class="text-5xl font-black tracking-tight text-white md:text-6xl">
-						El Netflix de la <span class="text-[#00d4ff]">emulación libre</span>
+						{t('home.heroLoadingTitle')} <span class="text-[#00d4ff]">{t('home.heroLoadingAccent')}</span>
 					</h1>
 					<p class="mt-4 text-lg text-slate-300">
-						Precargando las 8 fuentes en paralelo (FC2 JSON, Retrostic CDN, Archive.org, Minerva/Myrient API, Vimm's Lair, RomsFun, WowROMs y LoLROMs)…
+						{t('home.heroLoadingDesc')}
 					</p>
 				</div>
 			{/if}
@@ -197,14 +216,14 @@
 
 	<!-- Estantes horizontales -->
 	{#if libraryState.loadingHome && libraryState.shelves.length === 0}
-		<ShelfRow title="Super Nintendo" subtitle="Conectando fuentes en paralelo…" items={[]} loading={true} />
-		<ShelfRow title="Game Boy Advance" subtitle="Conectando fuentes en paralelo…" items={[]} loading={true} accentColor="#818cf8" />
-		<ShelfRow title="PlayStation" subtitle="Conectando fuentes en paralelo…" items={[]} loading={true} accentColor="#60a5fa" />
+		<ShelfRow title="Super Nintendo" subtitle={t('home.connecting')} items={[]} loading={true} />
+		<ShelfRow title="Game Boy Advance" subtitle={t('home.connecting')} items={[]} loading={true} accentColor="#818cf8" />
+		<ShelfRow title="PlayStation" subtitle={t('home.connecting')} items={[]} loading={true} accentColor="#60a5fa" />
 	{:else}
 		{#each libraryState.shelves as shelf (shelf.id)}
 			<ShelfRow
-				title={shelf.title}
-				subtitle={shelf.subtitle}
+				title={shelfTitle(shelf.id, shelf.title)}
+				subtitle={shelfSubtitle(shelf.id, shelf.subtitle)}
 				accentColor={shelf.accent_color}
 				items={shelf.items}
 				onSelectRom={openRom}

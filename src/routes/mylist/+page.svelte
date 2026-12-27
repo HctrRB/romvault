@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import ShelfRow from '$lib/components/ShelfRow.svelte';
 	import { api, type MyListData, type RomEntry } from '$lib/stores/api';
+	import { t } from '$lib/stores/i18n.svelte';
 	import { addToast, libraryState } from '$lib/stores/library.svelte';
 
 	let data = $state<MyListData | null>(null);
@@ -26,15 +27,15 @@
 
 <div class="flex flex-col gap-10 pb-16 pt-24">
 	<div class="px-6 lg:px-10">
-		<h1 class="text-4xl font-black tracking-tight text-white">Mi Lista</h1>
-		<p class="mt-1 text-sm text-slate-400">Continuar jugando, favoritos y ROMs listas para reproducir offline.</p>
+		<h1 class="text-4xl font-black tracking-tight text-white">{t('mylist.title')}</h1>
+		<p class="mt-1 text-sm text-slate-400">{t('mylist.subtitle')}</p>
 	</div>
 
 	{#if loading}
-		<ShelfRow title="Continuar jugando" items={[]} loading={true} />
+		<ShelfRow title={t('mylist.continue')} items={[]} loading={true} />
 	{:else if data}
-		<ShelfRow title="Continuar jugando" subtitle="Últimas sesiones y favoritos" accentColor="#00d4ff" items={data.continue_playing} onSelectRom={openRom} />
-		<ShelfRow title="Favoritos" subtitle="Tus imprescindibles" accentColor="#f43f5e" items={data.favorites} onSelectRom={openRom} />
-		<ShelfRow title="Descargados offline" subtitle="Listos en tu disco" accentColor="#4ade80" items={data.downloaded} onSelectRom={openRom} />
+		<ShelfRow title={t('mylist.continue')} subtitle={t('mylist.continueSub')} accentColor="#00d4ff" items={data.continue_playing} onSelectRom={openRom} />
+		<ShelfRow title={t('mylist.favorites')} subtitle={t('mylist.favoritesSub')} accentColor="#f43f5e" items={data.favorites} onSelectRom={openRom} />
+		<ShelfRow title={t('mylist.downloaded')} subtitle={t('mylist.downloadedSub')} accentColor="#4ade80" items={data.downloaded} onSelectRom={openRom} />
 	{/if}
 </div>

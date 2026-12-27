@@ -4,6 +4,49 @@ Todos los cambios notables de **ROMVault** se documentan en este archivo siguien
 
 ---
 
+## [0.4.5] — 2026-12-27
+
+### Resumen
+Gran actualización de experiencia de usuario, configuración y calidad del catálogo: **5 perfiles generales de emulación** (incluyendo un perfil dedicado para **Steam Deck 800p**) más **ajustes individuales por consola**, interfaz bilingüe **Español / English**, **bloqueo nativo de pinch-to-zoom** en touchpad Wayland, menú de Ajustes rediseñado en 6 secciones lógicas sin duplicados, y auditoría completa del buscador con **paginación real**, ordenación, **0 duplicados**, reparación automática de portadas 404/hotlink y selector de **Región + Idioma** dentro de cada juego.
+
+### Añadido
+- **Perfiles generales de emulación + sobrescrituras individuales (`src-tauri/src/player/presets.rs`, `config.rs`, `settings/+page.svelte`):**
+  - 5 perfiles con descripción clara y claves Libretro 100% verificadas contra los binarios reales `.so` y `.wasm.data`:
+    - **Óptimo HD 2x** *(Recomendado — Batocera + RetroDECK + Libretro)*
+    - **Steam Deck (800p · 16:10)** *(dedicado para pantalla 1280×800, APU AMD RDNA 2 a 15W, 3DS 2x píxel perfecto + trackpad, PS2 2x + MTVU + widescreen, Dreamcast 1280×960 anisotrópico 4x)*
+    - **Fiel al original (1x)** *(Auténtico)*
+    - **Máximo rendimiento** *(Ligero · 60 FPS)*
+    - **Alta definición 3x** *(GPU potente)*
+  - Pestañas individuales para las **10 consolas** (resolución 3D, relación de aspecto, distribución de pantallas DS/3DS, corrección de color LCD, calidad de audio, idioma de consola, opciones avanzadas `clave = valor` Libretro y vista previa en vivo de las claves efectivas).
+  - Aplicación en caliente sin reiniciar ROMVault tanto en los 7 núcleos WASM como en el motor Libretro GL embebido.
+- **Soporte multi-idioma Español / English (`src/lib/stores/i18n.svelte.ts`):**
+  - Selector instantáneo en la barra superior (**ES / EN**) y en **Ajustes → 1. General**, persistido en `config.toml` y sincronizado con el idioma de EmulatorJS (`es-ES` / `en-US`).
+- **Buscador paginado y ordenado (`search_local_roms_paged`, `search_roms_paged`, `src/routes/search/+page.svelte`):**
+  - Eliminado el tope artificial de 60 resultados: paginación real con navegación arriba/abajo y contador exacto de juegos únicos.
+  - Selector de ordenación: `A → Z` (por defecto), `Z → A`, `Año (recientes)` y `Descargados primero`.
+- **Selector de Región + Idioma en cada ROM (`DetailView.svelte`, `get_game_variants`):**
+  - Normalización automática de códigos de idioma (`Español`, `English`, `Français`, `Deutsch`, `Italiano`, `日本語`, etc.) y selección directa de región e idioma entre todas las fuentes disponibles del juego.
+
+### Mejorado y Corregido
+- **Bloqueo total de zoom con dos dedos / trackpad (`src-tauri/src/lib.rs`, `+layout.svelte`, `app.html`, `app.css`):**
+  - Interceptación nativa de `gdk::EventType::TouchpadPinch` y `Ctrl+Scroll` en GTK3/Wayland, `zoom_level` fijado a `1.0`, `touch-action: pan-x pan-y`, `user-scalable=no` y bloqueo de atajos `Ctrl + / - / 0`.
+- **Menú de Ajustes auditado y reorganizado en 6 secciones lógicas sin duplicados:**
+  - Eliminado el bloque redundante/obsoleto de EmuDeck + instalación de Flatpaks + lista repetitiva de `romvault-integrated`.
+  - Nuevo índice rápido superior: `1. General · 2. Emulación · 3. BIOS · 4. Biblioteca · 5. Fuentes · 6. Almacenamiento`.
+- **Deduplicación real del catálogo (`libretro_thumbs.rs`, `db/queries.rs`):**
+  - Normalización de tildes/diacríticos (`Pokémon` = `Pokemon`), corchetes truncados sin cerrar (`[E`, `[USA`, `[Europe`), versiones multipunto (`v0.2.1`–`v0.2.3`) y discos (`Disc 1/2`), con migración automática en el arranque (`recompute_all_game_keys`).
+- **Reparación automática de portadas (`metadata/mod.rs`, `lib.rs`):**
+  - Los índices de `libretro-thumbnails` se cargan primero en el arranque; las URLs 404 antiguas y los enlaces bloqueados por hotlink (`dl.vimm.net`) se reemplazan o limpian automáticamente (284 enlaces 404 y 69 hotlinks bloqueados → 0 en pruebas reales).
+- **Corrección de claves Libretro silenciosamente ignoradas:** sustituidas `azahar_*`/`citra_use_hw_shaders`/`play_res_factor`/`snes9x_gfx_hires`/`desmume_pointer_mouse` por las claves reales verificadas en cada núcleo (`citra_resolution_factor`, `citra_use_hw_shader`, `play_res_multi`, `snes9x_hires_blend`, `desmume_firmware_language`, `mupen64plus-BilinearMode = "3point"`, etc.).
+
+### Verificación
+- `npm run check` (`svelte-check`): 0 errores, 0 advertencias.
+- `cargo test --lib`: **60/60 tests en verde**.
+- `cargo check --all-targets`: 0 advertencias.
+- Verificación en vivo en Wayland + auditoría SQLite: **0 portadas 404**, **0 enlaces `dl.vimm.net` bloqueados** y **0 grupos duplicados**.
+
+---
+
 ## [0.4.0] — 2026-12-27
 
 ### Resumen

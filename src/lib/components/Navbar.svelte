@@ -6,15 +6,20 @@
 	import Icon from './Icon.svelte';
 	import { activeDownloadCount, toggleDrawer } from '$lib/stores/downloads.svelte';
 	import { gamepadState } from '$lib/stores/gamepad.svelte';
+	import { i18nState, switchAndPersistLocale, t, type TranslationKey } from '$lib/stores/i18n.svelte';
 	import { libraryState } from '$lib/stores/library.svelte';
 
-	const tabs = [
-		{ href: '/', label: 'Inicio', icon: 'home' },
-		{ href: '/search', label: 'Explorar', icon: 'search' },
-		{ href: '/mylist', label: 'Mi Lista', icon: 'heart' },
-		{ href: '/downloads', label: 'Descargas', icon: 'download' },
-		{ href: '/settings', label: 'Ajustes', icon: 'settings' }
+	const tabs: { href: string; labelKey: TranslationKey; icon: string }[] = [
+		{ href: '/', labelKey: 'nav.home', icon: 'home' },
+		{ href: '/search', labelKey: 'nav.explore', icon: 'search' },
+		{ href: '/mylist', labelKey: 'nav.mylist', icon: 'heart' },
+		{ href: '/downloads', labelKey: 'nav.downloads', icon: 'download' },
+		{ href: '/settings', labelKey: 'nav.settings', icon: 'settings' }
 	];
+
+	function toggleLanguage() {
+		void switchAndPersistLocale(i18nState.locale === 'es' ? 'en' : 'es');
+	}
 
 	let activeCount = $derived(activeDownloadCount());
 	let scrolled = $state(false);
@@ -95,7 +100,7 @@
 						? 'bg-white text-slate-950 shadow-lg'
 						: 'text-slate-300 hover:bg-white/10 hover:text-white'}"
 				>
-					<span>{tab.label}</span>
+					<span>{t(tab.labelKey)}</span>
 					{#if tab.href === '/downloads' && activeCount > 0}
 						<span
 							class="ml-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-black {isActive(tab.href)
@@ -117,7 +122,7 @@
 				bind:this={searchInput}
 				bind:value={quickQuery}
 				type="text"
-				placeholder="Buscar juegos… (Ctrl+K)"
+				placeholder={t('nav.searchPlaceholder')}
 				class="w-44 rounded-full border border-white/10 bg-[#0c0e1a]/92 py-1.5 pl-9 pr-3 text-xs font-medium text-white placeholder-slate-400 outline-none transition-[width,border-color] focus:w-64 focus:border-[#00d4ff] focus:bg-[#0c0f1e]"
 			/>
 		</form>
@@ -135,12 +140,23 @@
 		<button
 			type="button"
 			data-bp-focus="true"
+			onclick={toggleLanguage}
+			class="bp-focusable flex h-9 items-center justify-center rounded-full border border-white/10 bg-[#151728]/92 px-3 text-[11px] font-black uppercase tracking-wider text-slate-100 transition hover:border-[#00d4ff]/50 hover:text-[#00d4ff]"
+			title={t('nav.languageTitle')}
+			aria-label={t('nav.languageTitle')}
+		>
+			{i18nState.locale.toUpperCase()}
+		</button>
+
+		<button
+			type="button"
+			data-bp-focus="true"
 			onclick={() => toggleDrawer()}
 			class="bp-focusable relative flex h-9 items-center gap-1.5 rounded-full border border-white/10 bg-[#151728]/92 px-3 text-xs font-bold text-slate-100 transition hover:bg-white/15"
-			title="Abrir cola de descargas (X)"
+			title={t('nav.queueTitle')}
 		>
 			<Icon name="download" size={15} />
-			<span class="hidden lg:inline">Cola</span>
+			<span class="hidden lg:inline">{t('nav.queue')}</span>
 			{#if activeCount > 0}
 				<span class="flex h-4 min-w-4 items-center justify-center rounded-full bg-[#00d4ff] px-1 text-[10px] font-black text-slate-950">
 					{activeCount}
@@ -153,8 +169,8 @@
 			data-bp-focus="true"
 			onclick={toggleFullscreen}
 			class="bp-focusable flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-[#151728]/92 text-slate-100 transition hover:bg-white/15"
-			title="Pantalla completa (F11)"
-			aria-label="Pantalla completa"
+			title={t('nav.fullscreen')}
+			aria-label={t('nav.fullscreen')}
 		>
 			<Icon name="maximize" size={15} />
 		</button>

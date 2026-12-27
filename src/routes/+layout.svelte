@@ -10,12 +10,14 @@
 	import { startGamepadEngine } from '$lib/gamepad/gamepad';
 	import { initDownloadListeners } from '$lib/stores/downloads.svelte';
 	import { api, initMediaBaseUrl } from '$lib/stores/api';
+	import { initLocale, t } from '$lib/stores/i18n.svelte';
 	import { addToast, libraryState, loadConsolesAndStats, updateRomInShelves } from '$lib/stores/library.svelte';
 
 	let { children } = $props();
 
 	onMount(() => {
 		void initMediaBaseUrl();
+		void initLocale();
 		loadConsolesAndStats();
 		initDownloadListeners();
 		const stopGamepad = startGamepadEngine();
@@ -27,13 +29,32 @@
 				const fav = await api.toggleFavorite(romId);
 				const updated = await api.getRomDetail(romId);
 				updateRomInShelves(updated);
-				addToast(fav ? `Favorita: ${updated.clean_title}` : `Quitada de favoritos: ${updated.clean_title}`, 'info');
+				addToast(`${fav ? t('detail.addedFav') : t('detail.removedFav')}: ${updated.clean_title}`, 'info');
 			} catch (e) {
 				addToast(String(e), 'error');
 			}
 		};
 
+		// Bloquear zoom accidental por pinch-to-zoom (touchpad dos dedos), Ctrl+rueda o Ctrl+/-/0
+		const onWheel = (ev: WheelEvent) => {
+			if (ev.ctrlKey || ev.metaKey) {
+				ev.preventDefault();
+			}
+		};
+		const onGesture = (ev: Event) => {
+			ev.preventDefault();
+		};
+		const onTouchMove = (ev: TouchEvent) => {
+			if (ev.touches.length > 1) {
+				ev.preventDefault();
+			}
+		};
+
 		const onKeydown = async (ev: KeyboardEvent) => {
+			if ((ev.ctrlKey || ev.metaKey) && ['+', '=', '-', '_', '0'].includes(ev.key)) {
+				ev.preventDefault();
+				return;
+			}
 			if (ev.key === 'F11') {
 				ev.preventDefault();
 				try {
@@ -55,10 +76,20 @@
 
 		window.addEventListener('romvault:toggle-favorite', onFav);
 		window.addEventListener('keydown', onKeydown);
+		window.addEventListener('wheel', onWheel, { passive: false });
+		window.addEventListener('gesturestart', onGesture, { passive: false });
+		window.addEventListener('gesturechange', onGesture, { passive: false });
+		window.addEventListener('gestureend', onGesture, { passive: false });
+		window.addEventListener('touchmove', onTouchMove, { passive: false });
 		return () => {
 			stopGamepad();
 			window.removeEventListener('romvault:toggle-favorite', onFav);
 			window.removeEventListener('keydown', onKeydown);
+			window.removeEventListener('wheel', onWheel);
+			window.removeEventListener('gesturestart', onGesture);
+			window.removeEventListener('gesturechange', onGesture);
+			window.removeEventListener('gestureend', onGesture);
+			window.removeEventListener('touchmove', onTouchMove);
 		};
 	});
 </script>

@@ -1,17 +1,19 @@
 pub mod bios;
 pub mod cores;
 pub mod native_host;
+pub mod presets;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, EmulationConfig};
 use crate::db::queries::get_rom_by_id;
 use crate::db::Database;
 
@@ -155,77 +157,10 @@ pub fn ejs_core_for_console(console: &str) -> Option<(&'static str, &'static str
     ejs_core_for_console_and_file(console, "", false)
 }
 
-/// Mejores settings por defecto estilo EmuDeck para cada núcleo EmulatorJS WASM.
+/// Mejores settings por defecto verificados para cada núcleo EmulatorJS WASM
+/// (usando el perfil general `optimal_hd` cuando no se pasan sobrescrituras).
 pub fn default_options_for_core(console: &str, core: &str) -> Value {
-    match core {
-        "snes9x" => json!({
-            "snes9x_aspect": "4:3",
-            "snes9x_overscan": "enabled",
-            "snes9x_gfx_hires": "enabled",
-            "snes9x_audio_interpolation": "gaussian",
-            "snes9x_blargg": "disabled"
-        }),
-        "mupen64plus_next" => json!({
-            "mupen64plus-cpucore": "cached_interpreter",
-            "mupen64plus-rdp-plugin": "gliden64",
-            "mupen64plus-43screensize": "640x480",
-            "mupen64plus-aspect": "4:3",
-            "mupen64plus-BilinearMode": "standard",
-            "mupen64plus-EnableLODEmulation": "True",
-            "mupen64plus-EnableFBEmulation": "True",
-            "mupen64plus-pak1": "memory"
-        }),
-        "pcsx_rearmed" => json!({
-            "pcsx_rearmed_drc": "disabled",
-            "pcsx_rearmed_neon_enhancement_enable": "enabled",
-            "pcsx_rearmed_neon_enhancement_no_main": "disabled",
-            "pcsx_rearmed_dithering": "enabled",
-            "pcsx_rearmed_spu_interpolation": "gaussian",
-            "pcsx_rearmed_pad1type": "analog",
-            "pcsx_rearmed_vibration": "enabled",
-            "pcsx_rearmed_bios": "HLE"
-        }),
-        "mednafen_psx_hw" => json!({
-            "beetle_psx_hw_internal_resolution": "2x(native)",
-            "beetle_psx_hw_pgxp_mode": "memory only",
-            "beetle_psx_hw_pgxp_vertex": "enabled",
-            "beetle_psx_hw_pgxp_texture": "enabled",
-            "beetle_psx_hw_dither_mode": "1x(native)",
-            "beetle_psx_hw_widescreen_hack": "disabled",
-            "beetle_psx_hw_skip_bios": "enabled"
-        }),
-        "mgba" => json!({
-            "mgba_color_correction": "GBA",
-            "mgba_interframe_blending": "smart",
-            "mgba_allow_opposing_directions": "no",
-            "mgba_solar_sensor_level": "0"
-        }),
-        "gambatte" => {
-            if console == "gbc" {
-                json!({
-                    "gambatte_gb_colorization": "GBC",
-                    "gambatte_gbc_color_correction": "GBC only",
-                    "gambatte_mix_frames": "lcd_ghosting_fast"
-                })
-            } else {
-                json!({
-                    "gambatte_gb_colorization": "internal",
-                    "gambatte_mix_frames": "lcd_ghosting_fast"
-                })
-            }
-        }
-        "desmume" => json!({
-            "desmume_internal_resolution": "512x384",
-            "desmume_screens_layout": "left/right",
-            "desmume_pointer_mouse": "enabled",
-            "desmume_frameskip": "0"
-        }),
-        "melonds" => json!({
-            "melonds_screen_layout": "Left/Right",
-            "melonds_touch_mode": "Mouse"
-        }),
-        _ => json!({}),
-    }
+    presets::build_wasm_options_json(console, core, &EmulationConfig::default())
 }
 
 pub fn build_player_info_for_rom(
@@ -312,6 +247,7 @@ pub fn build_player_info(
 pub struct PlayerServerState {
     pub db: Database,
     pub client: Client,
+    pub config: Arc<RwLock<AppConfig>>,
     pub ejs_cache_dir: PathBuf,
     pub ejs_upstream_base: String,
     pub media_dir: PathBuf,
@@ -333,7 +269,15 @@ fn normalize_ejs_base(raw: &str) -> String {
 
 /// Inicia el servidor HTTP/1.1 embebido en `127.0.0.1:0` para ejecutar EmulatorJS WASM
 /// y servir ROMs, BIOS, portadas locales cacheadas, SRAM y save states dentro de ROMVault.
-pub async fn start_player_server(db: Database, client: Client, cfg: &AppConfig) -> u16 {
+pub async fn start_player_server(
+    db: Database,
+    client: Client,
+    config: Arc<RwLock<AppConfig>>,
+) -> u16 {
+    let cfg = config
+        .read()
+        .map(|c| c.clone())
+        .unwrap_or_default();
     let base_data = AppConfig::expand_path(&cfg.paths.dats_dir)
         .parent()
         .map(|p| p.to_path_buf())
@@ -362,6 +306,7 @@ pub async fn start_player_server(db: Database, client: Client, cfg: &AppConfig) 
     let state = PlayerServerState {
         db,
         client,
+        config,
         ejs_cache_dir,
         ejs_upstream_base: normalize_ejs_base(&cfg.general.emulatorjs_data_url),
         media_dir,
@@ -525,13 +470,36 @@ pub fn render_player_html(
     file_name: &str,
     bios_name: Option<&str>,
 ) -> String {
+    render_player_html_with_options(
+        rom_id,
+        console,
+        title,
+        core,
+        file_name,
+        bios_name,
+        &EmulationConfig::default(),
+        "es",
+    )
+}
+
+pub fn render_player_html_with_options(
+    rom_id: &str,
+    console: &str,
+    title: &str,
+    core: &str,
+    file_name: &str,
+    bios_name: Option<&str>,
+    emulation: &EmulationConfig,
+    ui_language: &str,
+) -> String {
     let html_title = html_escape(title);
     let js_title = js_safe_string(title);
     let js_file = js_safe_string(file_name);
     let js_core = js_safe_string(core);
+    let ejs_lang = if ui_language.starts_with("en") { "en-US" } else { "es-ES" };
     let enc_id = urlencoding::encode(rom_id);
     let enc_file = urlencoding::encode(file_name);
-    let opts_json = serde_json::to_string(&default_options_for_core(console, core))
+    let opts_json = serde_json::to_string(&presets::build_wasm_options_json(console, core, emulation))
         .unwrap_or_else(|_| "{}".to_string())
         .replace("</", "<\\/");
 
@@ -558,12 +526,14 @@ pub fn render_player_html(
 <html lang="es">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
   <title>{html_title} — ROMVault Player</title>
   <style>
     html, body {{
       margin: 0; padding: 0; width: 100%; height: 100%;
       overflow: hidden; background: #07080f; color: #f8fafc;
       font-family: Inter, system-ui, sans-serif;
+      touch-action: none;
     }}
     #game {{ width: 100%; height: 100%; }}
   </style>
@@ -628,7 +598,7 @@ pub fn render_player_html(
     window.EJS_gameName = {js_title};
     window.EJS_gameUrl = '/rom/{enc_id}/{enc_file}';
     window.EJS_pathtodata = '/ejs/';
-    window.EJS_language = 'es-ES';
+    window.EJS_language = '{ejs_lang}';
     window.EJS_startOnLoaded = true;
     window.EJS_threads = false;
     window.EJS_disableDatabases = true;
@@ -886,13 +856,20 @@ async fn handle_connection(mut stream: TcpStream, state: PlayerServerState) -> s
             }
             fname
         };
-        let html = render_player_html(
+        let (emulation_cfg, ui_lang) = state
+            .config
+            .read()
+            .map(|c| (c.emulation.clone(), c.general.language.clone()))
+            .unwrap_or_else(|_| (EmulationConfig::default(), "es".to_string()));
+        let html = render_player_html_with_options(
             &rom.id,
             &rom.console,
             &rom.clean_title,
             core,
             &effective_file_name,
             bios_name.as_deref(),
+            &emulation_cfg,
+            &ui_lang,
         );
         return write_response(
             &mut stream,
@@ -1332,9 +1309,11 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let cfg_arc = Arc::new(RwLock::new(AppConfig::default()));
         let state = PlayerServerState {
             db,
             client: Client::new(),
+            config: cfg_arc.clone(),
             ejs_cache_dir: dir.path().join("ejs"),
             ejs_upstream_base: "https://cdn.emulatorjs.org/stable/data/".into(),
             media_dir,
@@ -1371,7 +1350,7 @@ mod tests {
         let (_, body) = txt.split_once("\r\n\r\n").unwrap();
         assert_eq!(body, "0123456789ABCDEF");
 
-        // 3. GET /player/rom_test1 => SIN COEP
+        // 3. GET /player/rom_test1 => SIN COEP y refleja cambios en caliente del perfil de emulación
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         s.write_all(b"GET /player/rom_test1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
         let mut raw = Vec::new();
@@ -1379,6 +1358,15 @@ mod tests {
         let txt = String::from_utf8_lossy(&raw);
         assert!(txt.starts_with("HTTP/1.1 200 OK"));
         assert!(!txt.contains("Cross-Origin-Embedder-Policy"));
+        assert!(txt.contains(r#""snes9x_audio_interpolation":"gaussian""#));
+
+        cfg_arc.write().unwrap().emulation.preset = "performance".into();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /player/rom_test1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let txt = String::from_utf8_lossy(&raw);
+        assert!(txt.contains(r#""snes9x_audio_interpolation":"simple""#));
 
         // 4. GET /media/snes/box.png => 200 OK y path traversal bloqueado
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();

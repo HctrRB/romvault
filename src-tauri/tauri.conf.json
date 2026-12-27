@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/schema.json",
   "productName": "ROMVault",
-  "version": "0.4.0",
+  "version": "0.4.5",
   "identifier": "io.romvault.app",
   "build": {
     "beforeDevCommand": "npm run dev",

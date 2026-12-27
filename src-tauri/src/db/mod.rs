@@ -307,4 +307,118 @@ mod tests {
         assert!(after.local_path.is_none());
         assert_eq!(after.status, "remote");
     }
+
+    #[test]
+    fn deduplica_acentos_corchetes_truncados_y_versiones() {
+        assert_eq!(queries::compute_game_key("Pokémon Snap"), queries::compute_game_key("Pokemon Snap"));
+        assert_eq!(
+            queries::compute_game_key("1080 TenEighty Snowboarding [E"),
+            queries::compute_game_key("1080 TenEighty Snowboarding [U")
+        );
+        assert_eq!(
+            queries::compute_game_key("Pokemon Halcyon Emerald v0.2.1"),
+            queries::compute_game_key("Pokemon Halcyon Emerald v0.2.3")
+        );
+    }
+
+    #[test]
+    fn buscador_paginado_supera_60_y_ordena_alfabeticamente() {
+        let db = Database::in_memory().unwrap();
+        let remotes: Vec<RemoteRom> = (0..85)
+            .rev()
+            .map(|i| RemoteRom {
+                source: "archive_org".into(),
+                source_id: format!("g_{i:03}"),
+                console: "snes".into(),
+                title: format!("Game {:03} (USA)", i),
+                clean_title: format!("Game {:03}", i),
+                file_name: format!("Game {:03} (USA).sfc", i),
+                file_size: 1_000_000,
+                region: Some("USA".into()),
+                language: Some("En".into()),
+                year: Some(1994),
+                genre: None,
+                download_url: Some(format!("https://example.org/g_{i:03}.sfc")),
+                torrent_path: None,
+                torrent_file_index: None,
+                crc32: None,
+                md5: None,
+                sha1: None,
+                boxart_url: None,
+                screenshot_url: None,
+            })
+            .collect();
+        db.with_conn_mut(|c| queries::upsert_remote_roms_batch(c, &remotes))
+            .unwrap();
+
+        let q1 = SearchQuery {
+            console: Some("snes".into()),
+            page: Some(1),
+            page_size: Some(60),
+            sort_by: Some("title_asc".into()),
+            ..Default::default()
+        };
+        let p1 = db.with_conn(|c| queries::query_roms_paged(c, &q1)).unwrap();
+        assert_eq!(p1.total, 85);
+        assert_eq!(p1.total_pages, 2);
+        assert_eq!(p1.items.len(), 60);
+        assert_eq!(p1.items[0].clean_title, "Game 000");
+        assert_eq!(p1.items[59].clean_title, "Game 059");
+
+        let q2 = SearchQuery {
+            page: Some(2),
+            ..q1
+        };
+        let p2 = db.with_conn(|c| queries::query_roms_paged(c, &q2)).unwrap();
+        assert_eq!(p2.items.len(), 25);
+        assert_eq!(p2.items[0].clean_title, "Game 060");
+        assert_eq!(p2.items[24].clean_title, "Game 084");
+    }
+
+    #[test]
+    fn variantes_exponen_region_e_idiomas_normalizados() {
+        let db = Database::in_memory().unwrap();
+        let make = |sid: &str, region: &str, lang: Option<&str>, fname: &str| RemoteRom {
+            source: "archive_org".into(),
+            source_id: sid.into(),
+            console: "ds".into(),
+            title: fname.into(),
+            clean_title: "New Super Mario Bros".into(),
+            file_name: fname.into(),
+            file_size: 32_000_000,
+            region: Some(region.into()),
+            language: lang.map(String::from),
+            year: Some(2006),
+            genre: None,
+            download_url: Some(format!("https://example.org/{sid}.nds")),
+            torrent_path: None,
+            torrent_file_index: None,
+            crc32: None,
+            md5: None,
+            sha1: None,
+            boxart_url: None,
+            screenshot_url: None,
+        };
+        let eu = db
+            .with_conn(|c| {
+                upsert_remote_rom(
+                    c,
+                    &make("1", "Europe", Some("En,Fr,De,Es,It"), "New Super Mario Bros (Europe) (En,Fr,De,Es,It).nds"),
+                )
+            })
+            .unwrap();
+        let _us = db
+            .with_conn(|c| upsert_remote_rom(c, &make("2", "USA", None, "New Super Mario Bros (USA).nds")))
+            .unwrap();
+
+        let variants = db.with_conn(|c| queries::get_game_variants(c, &eu.id, false)).unwrap();
+        assert_eq!(variants.len(), 2);
+        let v_eu = variants.iter().find(|v| v.region == "Europe").unwrap();
+        assert!(v_eu.languages.contains(&"Es".to_string()));
+        assert!(v_eu.languages.contains(&"En".to_string()));
+        assert!(v_eu.language_options.iter().any(|o| o.code == "Es" && o.label == "Español"));
+
+        let v_us = variants.iter().find(|v| v.region == "USA").unwrap();
+        assert_eq!(v_us.languages, vec!["En".to_string()]);
+    }
 }

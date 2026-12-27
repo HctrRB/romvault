@@ -1,6 +1,6 @@
 {
   "name": "romvault",
-  "version": "0.4.0",
+  "version": "0.4.5",
   "private": true,
   "description": "ROMVault — Gestor, descargador y reproductor integrado de 10 consolas para Linux estilo Big Picture",
   "type": "module",

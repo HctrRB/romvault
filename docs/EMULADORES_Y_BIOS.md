@@ -17,9 +17,18 @@ ROMVault integra las **10 consolas** directamente dentro de la aplicación. No n
 | **PS2** | Play! HLE / LRPS2 (Libretro GL embebido) | `.iso`, `.chd`, `.cso`, `.bin` | **Play! HLE** arranca sin BIOS. Si añades tu dump BIOS PS2 de 4 MB (`scph39001.bin`, etc.) en `~/Games/BIOS/`, ROMVault activa automáticamente **LRPS2 / PCSX2** |
 | **Nintendo 3DS** | Azahar / Citra (Libretro GL embebido) | `.3ds`, `.cci` (descifrados), `.3dsx`, `.cia` | No requiere BIOS (HLE integrado). Las ROMs cifradas requieren descifrado previo |
 
-## 2. Precarga 100% offline
+## 2. Perfiles generales y ajustes individuales (incluye Steam Deck)
 
-Desde **Ajustes → Motores integrados → Pre-descargar los 10 motores offline**, ROMVault descarga y guarda localmente:
+Desde **Ajustes → 2. Emulación**, puedes elegir un perfil general para las 10 consolas y, además, personalizar individualmente cualquier consola:
+- **Óptimo HD 2x (Recomendado):** equilibrio de nitidez, fidelidad y fluidez inspirado en Batocera + RetroDECK + Libretro.
+- **Steam Deck (800p · 16:10):** perfil dedicado para pantalla 1280×800 y APU AMD RDNA 2 a 15W (3DS 2x píxel perfecto + trackpad/táctil, PS2 2x + MTVU + 16:9 widescreen, Dreamcast 1280×960 anisotrópico 4x).
+- **Fiel al original (1x):** resolución nativa sin reescalado, dithering original y colorimetría LCD fiel.
+- **Máximo rendimiento:** 1x en 3D, multihilo y filtros ligeros para 60 FPS en equipos modestos.
+- **Alta definición 3x:** reescalado 3x y anisotrópico 16x para GPUs potentes.
+
+## 3. Precarga 100% offline
+
+Desde **Ajustes → 2. Emulación → Pre-descargar los 10 motores offline**, ROMVault descarga y guarda localmente:
 - Los archivos base de EmulatorJS y los 7 núcleos WASM (incluidas las variantes `-legacy-wasm.data`) en `~/.local/share/romvault/ejs-cache/`.
 - Los núcleos Libretro GL nativos (`flycast_libretro.so`, `azahar_libretro.so`, `citra_libretro.so`, `play_libretro.so`, `pcsx2_libretro.so`, `pcsx_rearmed_libretro.so`) en `~/.local/share/romvault/cores/`.
 

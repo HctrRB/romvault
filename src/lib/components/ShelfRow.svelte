@@ -3,6 +3,7 @@
 	import SkeletonCard from './SkeletonCard.svelte';
 	import Icon from './Icon.svelte';
 	import type { RomEntry } from '$lib/stores/api';
+	import { t } from '$lib/stores/i18n.svelte';
 
 	interface Props {
 		title: string;
@@ -48,7 +49,7 @@
 			<div>
 				<h2 class="text-2xl font-extrabold tracking-tight text-white lg:text-[26px]">{title}</h2>
 				{#if subtitle}
-					<p class="text-xs font-medium text-slate-400">{subtitle} · {items.length} títulos</p>
+					<p class="text-xs font-medium text-slate-400">{subtitle} · {t('shelf.titles', { count: items.length })}</p>
 				{/if}
 			</div>
 		</div>
@@ -61,14 +62,14 @@
 					onclick={onViewAll}
 					class="bp-focusable rounded-xl border border-white/10 bg-white/[0.05] px-3.5 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-white/10 hover:text-white"
 				>
-					Ver todo
+					{t('shelf.viewAll')}
 				</button>
 			{/if}
 			<button
 				type="button"
 				onclick={() => scrollBy(-680)}
 				class="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/[0.05] text-slate-300 transition hover:bg-white/15 hover:text-white"
-				aria-label="Desplazar izquierda"
+				aria-label={t('shelf.scrollLeft')}
 			>
 				<Icon name="chevron-left" size={18} />
 			</button>
@@ -76,7 +77,7 @@
 				type="button"
 				onclick={() => scrollBy(680)}
 				class="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/[0.05] text-slate-300 transition hover:bg-white/15 hover:text-white"
-				aria-label="Desplazar derecha"
+				aria-label={t('shelf.scrollRight')}
 			>
 				<Icon name="chevron-right" size={18} />
 			</button>
@@ -93,7 +94,7 @@
 			{/each}
 		{:else if items.length === 0}
 			<div class="flex h-44 w-full items-center justify-center rounded-2xl border border-dashed border-white/10 bg-white/[0.02] px-6 text-center text-sm text-slate-400">
-				No hay ROMs cargadas para esta sección todavía. Usa Buscar o pulsa "Ver todo".
+				{t('shelf.empty')}
 			</div>
 		{:else}
 			{#each visibleItems as rom (rom.id)}
@@ -105,8 +106,8 @@
 					onclick={() => (visibleCount = items.length)}
 					class="bp-card flex shrink-0 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-white/15 bg-[#121424] text-sm font-bold text-slate-200 hover:border-[#00d4ff]/60 hover:text-[#00d4ff]"
 				>
-					<span>Mostrar más</span>
-					<span class="text-xs font-semibold text-slate-400">+{remaining} títulos</span>
+					<span>{t('shelf.showMore')}</span>
+					<span class="text-xs font-semibold text-slate-400">{t('shelf.moreTitles', { count: remaining })}</span>
 				</button>
 			{/if}
 		{/if}

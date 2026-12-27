@@ -62,13 +62,43 @@ fn region_score(name: &str) -> i32 {
     s
 }
 
+/// Elimina tildes y diacríticos latinos frecuentes (`Pokémon` -> `Pokemon`, `Ōkami` -> `Okami`).
+pub fn strip_latin_diacritics(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let mapped = match ch {
+            'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' | 'ā' => 'a',
+            'Á' | 'À' | 'Ä' | 'Â' | 'Ã' | 'Å' | 'Ā' => 'A',
+            'é' | 'è' | 'ë' | 'ê' | 'ē' => 'e',
+            'É' | 'È' | 'Ë' | 'Ê' | 'Ē' => 'E',
+            'í' | 'ì' | 'ï' | 'î' | 'ī' => 'i',
+            'Í' | 'Ì' | 'Ï' | 'Î' | 'Ī' => 'I',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' | 'ø' | 'ō' => 'o',
+            'Ó' | 'Ò' | 'Ö' | 'Ô' | 'Õ' | 'Ø' | 'Ō' => 'O',
+            'ú' | 'ù' | 'ü' | 'û' | 'ū' => 'u',
+            'Ú' | 'Ù' | 'Ü' | 'Û' | 'Ū' => 'U',
+            'ñ' => 'n',
+            'Ñ' => 'N',
+            'ç' => 'c',
+            'Ç' => 'C',
+            'ý' | 'ÿ' => 'y',
+            'Ý' | 'Ÿ' => 'Y',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
 /// Normaliza un título o nombre de archivo para emparejamiento robusto:
-/// elimina tags `(...)`, `[...]`, versiones TOSEC `v1.001`, prefijos numéricos `6108 - `,
+/// elimina diacríticos, tags `(...)`, `[...]`, corchetes/paréntesis truncados sin cerrar,
+/// versiones `v1.001`/`v0.2.2`/`Rev 1`, prefijos numéricos `6108 - `,
 /// mueve artículos finales (`Title, The` -> `The Title`) y deja solo alfanuméricos en minúscula.
 pub fn normalize_match_key(raw: &str) -> String {
     static RE_PARENS: OnceLock<Regex> = OnceLock::new();
     static RE_BRACKETS: OnceLock<Regex> = OnceLock::new();
     static RE_VERSION: OnceLock<Regex> = OnceLock::new();
+    static RE_DISC: OnceLock<Regex> = OnceLock::new();
     static RE_PREFIX_NUM: OnceLock<Regex> = OnceLock::new();
     static RE_EXT: OnceLock<Regex> = OnceLock::new();
 
@@ -78,24 +108,32 @@ pub fn normalize_match_key(raw: &str) -> String {
     });
     let re_parens = RE_PARENS.get_or_init(|| Regex::new(r"\([^)]*\)").expect("regex parens válida"));
     let re_brackets = RE_BRACKETS.get_or_init(|| Regex::new(r"\[[^\]]*\]").expect("regex brackets válida"));
-    let re_version = RE_VERSION.get_or_init(|| Regex::new(r"(?i)\bv\d+\.\d+\w*\b").expect("regex version válida"));
+    let re_version = RE_VERSION.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:v\d+(?:\.\d+)+\w*|rev\s*[a-z0-9]+)\b").expect("regex version válida")
+    });
+    let re_disc = RE_DISC.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:disc|disk|cd)\s*\d+\b").expect("regex disc válida")
+    });
     let re_prefix_num = RE_PREFIX_NUM.get_or_init(|| Regex::new(r"^\d{4,5}\s*-\s*").expect("regex prefix válida"));
 
-    let mut s = raw.rsplit('/').next().unwrap_or(raw).to_string();
+    let mut s = strip_latin_diacritics(raw.rsplit('/').next().unwrap_or(raw));
     s = re_ext.replace(&s, "").to_string();
     s = re_prefix_num.replace(&s, "").to_string();
     s = s.replace("_apfix", " ");
-    // Eliminar paréntesis abiertos truncados al final (ej. "007: Tomorrow Never Dies (Clon")
-    if let (Some(open_idx), None) = (s.rfind('('), s.rfind(')')) {
-        s.truncate(open_idx);
-    } else if let (Some(open_idx), Some(close_idx)) = (s.rfind('('), s.rfind(')')) {
-        if open_idx > close_idx {
+    // Eliminar paréntesis o corchetes abiertos truncados al final (ej. "007: Tomorrow (Clon", "1080 [E")
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let (Some(open_idx), None) = (s.rfind(open), s.rfind(close)) {
             s.truncate(open_idx);
+        } else if let (Some(open_idx), Some(close_idx)) = (s.rfind(open), s.rfind(close)) {
+            if open_idx > close_idx {
+                s.truncate(open_idx);
+            }
         }
     }
     s = re_parens.replace_all(&s, " ").to_string();
     s = re_brackets.replace_all(&s, " ").to_string();
     s = re_version.replace_all(&s, " ").to_string();
+    s = re_disc.replace_all(&s, " ").to_string();
     s = s.replace('_', " ").replace('&', " and ");
 
     // Normalizar artículos invertidos: "Legend of Zelda, The - Ocarina" -> "The Legend of Zelda - Ocarina"

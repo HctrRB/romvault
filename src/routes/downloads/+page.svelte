@@ -3,20 +3,11 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import { api, formatBytes, formatEta, formatSpeed, resolveMediaSrc } from '$lib/stores/api';
 	import { downloadsState, refreshDownloads } from '$lib/stores/downloads.svelte';
+	import { t, translateDownloadStatus } from '$lib/stores/i18n.svelte';
 	import { addToast } from '$lib/stores/library.svelte';
 
 	let torrentPath = $state('');
 	let importing = $state(false);
-
-	const statusLabel: Record<string, string> = {
-		queued: 'En cola',
-		downloading: 'Descargando',
-		verifying: 'Verificando…',
-		paused: 'Pausada',
-		completed: 'Completada',
-		error: 'Error',
-		cancelled: 'Cancelada'
-	};
 
 	onMount(() => {
 		refreshDownloads();
@@ -35,7 +26,7 @@
 		try {
 			const removed = await api.clearDownloads();
 			await refreshDownloads();
-			addToast(`Historial limpiado (${removed} entradas)`, 'info');
+			addToast(t('downloads.historyCleared', { count: removed }), 'info');
 		} catch (e) {
 			addToast(String(e), 'error');
 		}
@@ -59,9 +50,9 @@
 <div class="mx-auto flex max-w-6xl flex-col gap-8 px-6 pb-12 pt-24 lg:px-10">
 	<div class="flex flex-wrap items-center justify-between gap-4">
 		<div>
-			<h1 class="text-3xl font-black tracking-tight text-white lg:text-4xl">Gestor de descargas</h1>
+			<h1 class="text-3xl font-black tracking-tight text-white lg:text-4xl">{t('downloads.title')}</h1>
 			<p class="text-sm text-slate-400">
-				Control en tiempo real con resume HTTP (Archive.org), extracción selectiva con aria2c (Minerva/Myrient) y verificación automática.
+				{t('downloads.subtitle')}
 			</p>
 		</div>
 		<div class="flex items-center gap-2">
@@ -71,7 +62,7 @@
 				onclick={clearHistory}
 				class="bp-focusable flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.06] px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-white/15"
 			>
-				<Icon name="x" size={16} /> Limpiar historial
+				<Icon name="x" size={16} /> {t('downloads.clearHistory')}
 			</button>
 			<button
 				type="button"
@@ -79,7 +70,7 @@
 				onclick={refreshDownloads}
 				class="bp-focusable flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.06] px-4 py-2.5 text-sm font-semibold text-white hover:bg-white/15"
 			>
-				<Icon name="refresh" size={16} /> Actualizar
+				<Icon name="refresh" size={16} /> {t('downloads.refresh')}
 			</button>
 		</div>
 	</div>
@@ -87,7 +78,7 @@
 	<!-- Importador de torrent de Minerva / Myrient -->
 	<div class="flex flex-col gap-3 rounded-3xl border border-white/10 bg-[#16162b] p-5 sm:flex-row sm:items-center">
 		<div class="flex-1">
-			<div class="text-sm font-bold text-white">Importar archivo .torrent (Minerva / Myrient)</div>
+			<div class="text-sm font-bold text-white">{t('downloads.importTorrentTitle')}</div>
 			<input
 				type="text"
 				bind:value={torrentPath}
@@ -102,7 +93,7 @@
 			onclick={importTorrent}
 			class="bp-focusable shrink-0 rounded-xl bg-[#00d4ff] px-6 py-3 text-sm font-extrabold text-slate-950 hover:bg-[#38bdf8] disabled:opacity-50"
 		>
-			{importing ? 'Importando…' : 'Importar torrent'}
+			{importing ? t('downloads.importing') : t('downloads.importTorrentBtn')}
 		</button>
 	</div>
 
@@ -111,9 +102,9 @@
 		{#if downloadsState.items.length === 0}
 			<div class="flex flex-col items-center justify-center gap-3 rounded-3xl border border-dashed border-white/10 bg-white/[0.02] py-20 text-center text-slate-400">
 				<Icon name="download" size={36} class="text-slate-600" />
-				<p class="text-base font-semibold text-slate-300">Tu cola de descargas está vacía</p>
+				<p class="text-base font-semibold text-slate-300">{t('downloads.empty')}</p>
 				<a href="/search" class="rounded-xl bg-[#00d4ff] px-5 py-2.5 text-sm font-bold text-slate-950">
-					Explorar ROMs
+					{t('downloads.exploreRoms')}
 				</a>
 			</div>
 		{:else}
@@ -133,7 +124,7 @@
 						<div class="flex flex-wrap items-center justify-between gap-2">
 							<h3 class="truncate text-lg font-extrabold text-white">{task.title}</h3>
 							<span class="rounded-lg bg-white/10 px-2.5 py-0.5 text-xs font-bold uppercase text-[#00d4ff]">
-								{statusLabel[task.status] ?? task.status}
+								{translateDownloadStatus(task.status)}
 							</span>
 						</div>
 						<div class="mt-1 text-xs text-slate-400">
@@ -170,7 +161,7 @@
 								onclick={() => doAction(() => api.pauseDownload(task.id))}
 								class="rounded-xl bg-white/10 px-3.5 py-2 text-xs font-bold text-white hover:bg-white/20"
 							>
-								Pausar
+								{t('downloads.pause')}
 							</button>
 						{/if}
 						{#if task.status === 'paused' || (task.status === 'queued' && task.retries > 0)}
@@ -179,7 +170,7 @@
 								onclick={() => doAction(() => api.resumeDownload(task.id))}
 								class="rounded-xl bg-[#00d4ff] px-3.5 py-2 text-xs font-bold text-slate-950"
 							>
-								Reanudar
+								{t('downloads.resume')}
 							</button>
 						{/if}
 						{#if task.status === 'error' || task.status === 'cancelled'}
@@ -188,7 +179,7 @@
 								onclick={() => doAction(() => api.retryDownload(task.id))}
 								class="rounded-xl bg-[#00d4ff] px-3.5 py-2 text-xs font-bold text-slate-950"
 							>
-								Reintentar
+								{t('downloads.retry')}
 							</button>
 						{/if}
 						{#if task.status !== 'completed' && task.status !== 'cancelled'}
@@ -197,7 +188,7 @@
 								onclick={() => doAction(() => api.cancelDownload(task.id))}
 								class="rounded-xl bg-rose-500/20 px-3.5 py-2 text-xs font-bold text-rose-300"
 							>
-								Cancelar
+								{t('downloads.cancel')}
 							</button>
 						{/if}
 					</div>

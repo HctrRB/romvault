@@ -102,7 +102,12 @@ async fn prueba_v2_vimm_wowroms_player_y_velocidad() {
     })
     .unwrap();
 
-    let port = start_player_server(db.clone(), client.clone(), &cfg).await;
+    let port = start_player_server(
+        db.clone(),
+        client.clone(),
+        std::sync::Arc::new(std::sync::RwLock::new(cfg.clone())),
+    )
+    .await;
     assert!(port > 0);
     let player_resp = client
         .get(format!("http://127.0.0.1:{port}/player/{}", entry.id))
