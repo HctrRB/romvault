@@ -34,7 +34,7 @@
 	let nativeRunning = $state(false);
 	let nativeStarting = $state(false);
 	let nativeAutoStarted = $state(false);
-	let nativeStatusMsg = $state<string>('Preparando motor Libretro GL integrado…');
+	let nativeStatusMsg = $state<string>('');
 
 	let dlTask = $derived(
 		rom ? downloadsState.items.find((d) => d.rom_id === rom!.id) : undefined
@@ -92,9 +92,7 @@
 		if (!rom || nativeStarting) return;
 		nativeStarting = true;
 		playerError = null;
-		nativeStatusMsg = info?.core_installed
-			? `Iniciando ${info.engine_label}…`
-			: `Descargando e iniciando ${info?.engine_label ?? 'motor integrado'}…`;
+		nativeStatusMsg = info?.core_installed ? t('player.startingEngine') : t('player.dlInstant');
 		try {
 			const st = await api.startNativePlayer(rom.id);
 			nativeRunning = st.running;
@@ -275,9 +273,9 @@
 				playerError = null;
 				nativeStatusMsg = ev.message;
 			} else if (ev.event === 'state_saved') {
-				addToast(`Estado guardado (${ev.message}) en ~/Games/States/romvault/`, 'success');
+				addToast(t('player.stateSaved'), 'success');
 			} else if (ev.event === 'state_loaded') {
-				addToast('Estado restaurado', 'success');
+				addToast(t('player.stateLoaded'), 'success');
 			} else if (ev.event === 'state_error') {
 				addToast(ev.message, 'info');
 			} else if (ev.event === 'error') {

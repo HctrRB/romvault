@@ -49,12 +49,7 @@
 
 <div class="mx-auto flex max-w-6xl flex-col gap-8 px-6 pb-12 pt-24 lg:px-10">
 	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<h1 class="text-3xl font-black tracking-tight text-white lg:text-4xl">{t('downloads.title')}</h1>
-			<p class="text-sm text-slate-400">
-				{t('downloads.subtitle')}
-			</p>
-		</div>
+		<h1 class="text-3xl font-black tracking-tight text-white lg:text-4xl">{t('downloads.title')}</h1>
 		<div class="flex items-center gap-2">
 			<button
 				type="button"
@@ -73,28 +68,6 @@
 				<Icon name="refresh" size={16} /> {t('downloads.refresh')}
 			</button>
 		</div>
-	</div>
-
-	<!-- Importador de torrent de Minerva / Myrient -->
-	<div class="flex flex-col gap-3 rounded-3xl border border-white/10 bg-[#16162b] p-5 sm:flex-row sm:items-center">
-		<div class="flex-1">
-			<div class="text-sm font-bold text-white">{t('downloads.importTorrentTitle')}</div>
-			<input
-				type="text"
-				bind:value={torrentPath}
-				placeholder="/ruta/al/pack-snes-nointro.torrent"
-				class="mt-2 w-full rounded-xl border border-white/10 bg-[#0f1022] px-4 py-2.5 text-sm text-white placeholder-slate-500 outline-none focus:border-[#00d4ff]"
-			/>
-		</div>
-		<button
-			type="button"
-			data-bp-focus="true"
-			disabled={importing || !torrentPath.trim()}
-			onclick={importTorrent}
-			class="bp-focusable shrink-0 rounded-xl bg-[#00d4ff] px-6 py-3 text-sm font-extrabold text-slate-950 hover:bg-[#38bdf8] disabled:opacity-50"
-		>
-			{importing ? t('downloads.importing') : t('downloads.importTorrentBtn')}
-		</button>
 	</div>
 
 	<!-- Lista de tareas -->
@@ -196,4 +169,27 @@
 			{/each}
 		{/if}
 	</div>
+
+	<!-- Importar .torrent opcional (plegable) -->
+	<details class="rounded-2xl border border-white/10 bg-[#16162b]/70 p-4">
+		<summary class="cursor-pointer select-none text-xs font-bold text-slate-300">
+			{t('downloads.importTorrentTitle')}
+		</summary>
+		<div class="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+			<input
+				type="text"
+				bind:value={torrentPath}
+				placeholder="/path/to/pack.torrent"
+				class="flex-1 rounded-xl border border-white/10 bg-[#0f1022] px-3.5 py-2 text-sm text-white placeholder-slate-500 outline-none focus:border-[#00d4ff]"
+			/>
+			<button
+				type="button"
+				disabled={importing || !torrentPath.trim()}
+				onclick={importTorrent}
+				class="shrink-0 rounded-xl bg-[#00d4ff] px-5 py-2 text-xs font-extrabold text-slate-950 hover:bg-[#38bdf8] disabled:opacity-50"
+			>
+				{importing ? t('downloads.importing') : t('downloads.importTorrentBtn')}
+			</button>
+		</div>
+	</details>
 </div>

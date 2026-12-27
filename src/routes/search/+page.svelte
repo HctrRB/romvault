@@ -207,29 +207,20 @@
 </script>
 
 <div class="mx-auto flex max-w-[1800px] flex-col gap-7 px-6 pb-16 pt-24 lg:px-10">
-	<div class="flex flex-wrap items-end justify-between gap-4">
-		<div class="flex flex-col gap-1">
-			<div class="flex flex-wrap items-center gap-3">
-				<h1 class="text-3xl font-black tracking-tight text-white lg:text-4xl">{t('search.title')}</h1>
-				{#if preload?.running}
-					<span class="rounded-full border border-[#00d4ff]/35 bg-[#00d4ff]/15 px-3 py-1 text-[11px] font-bold text-[#00d4ff]">
-						{t('search.preloading', { done: preload.completed_steps, total: preload.total_steps })}
-					</span>
-				{:else if preload?.done}
-					<span class="rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1 text-[11px] font-bold text-emerald-300">
-						{t('search.preloaded')}
-					</span>
-				{/if}
-			</div>
-			<p class="text-sm text-slate-400">
-				{t('search.subtitle')}
-			</p>
+	<div class="flex flex-wrap items-center justify-between gap-4">
+		<div class="flex items-center gap-3">
+			<h1 class="text-3xl font-black tracking-tight text-white lg:text-4xl">{t('search.title')}</h1>
+			{#if preload?.running}
+				<span class="rounded-full border border-[#00d4ff]/35 bg-[#00d4ff]/15 px-3 py-1 text-[11px] font-bold text-[#00d4ff]">
+					{t('search.preloading')}
+				</span>
+			{/if}
 		</div>
 		<button
 			type="button"
 			disabled={loadingRemote}
 			onclick={() => runSearch(query, true, true)}
-			class="rounded-xl border border-[#00d4ff]/30 bg-[#00d4ff]/15 px-4 py-2 text-xs font-extrabold text-[#00d4ff] hover:bg-[#00d4ff] hover:text-slate-950 disabled:opacity-50"
+			class="rounded-xl border border-white/10 bg-[#151728] px-4 py-2 text-xs font-bold text-slate-200 hover:border-[#00d4ff]/50 hover:text-white disabled:opacity-50"
 		>
 			{loadingRemote ? t('search.updatingOnline') : t('search.refreshOnline')}
 		</button>

@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import ShelfRow from '$lib/components/ShelfRow.svelte';
 	import Icon from '$lib/components/Icon.svelte';
-	import { api, resolveMediaSrc, WASM_CONSOLES, type RomEntry } from '$lib/stores/api';
+	import { api, resolveMediaSrc, type RomEntry } from '$lib/stores/api';
 	import { t } from '$lib/stores/i18n.svelte';
 	import {
 		addToast,
@@ -20,7 +20,6 @@
 	let heroBg = $derived(
 		hero ? resolveMediaSrc(hero.screenshot_local ?? hero.boxart_local, hero.screenshot_url ?? hero.boxart_url) : null
 	);
-	let isWasm = $derived(hero ? WASM_CONSOLES.includes(hero.console) : false);
 
 	onMount(async () => {
 		await loadConsolesAndStats();
@@ -87,15 +86,6 @@
 						>
 							{heroMeta?.name ?? hero.console.toUpperCase()}
 						</span>
-						{#if isWasm}
-							<span class="rounded-md border border-[#00d4ff]/40 bg-[#00d4ff]/15 px-2.5 py-0.5 text-xs font-bold text-[#00d4ff]">
-								{t('home.wasmBadge')}
-							</span>
-						{:else}
-							<span class="rounded-md border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-0.5 text-xs font-bold text-indigo-300">
-								{t('home.glBadge')}
-							</span>
-						{/if}
 						{#if hero.region}
 							<span class="rounded-md bg-white/10 px-2 py-0.5 text-xs font-semibold text-slate-200">{hero.region}</span>
 						{/if}
@@ -108,15 +98,11 @@
 						{hero.clean_title}
 					</h1>
 
-					<p class="max-w-2xl line-clamp-3 text-base leading-relaxed text-slate-300 lg:text-lg">
-						{hero.description ??
-							t('home.heroFallbackDesc', {
-								region:
-									hero.available_regions && hero.available_regions.length > 1
-										? t('home.regionsCount', { count: hero.available_regions.length })
-										: (hero.region ?? 'Global')
-							})}
-					</p>
+					{#if hero.description}
+						<p class="max-w-2xl line-clamp-3 text-base leading-relaxed text-slate-300 lg:text-lg">
+							{hero.description}
+						</p>
+					{/if}
 
 					<div class="flex flex-wrap items-center gap-3 pt-1">
 						<button

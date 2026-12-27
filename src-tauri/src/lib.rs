@@ -1021,9 +1021,19 @@ async fn clear_downloads(state: State<'_, AppState>) -> Result<usize, String> {
 
 #[tauri::command]
 async fn sync_openvgdb(state: State<'_, AppState>) -> Result<String, String> {
-    run_sync_openvgdb(&state.http_client, &state.cfg())
+    let cfg = state.cfg();
+    let msg = run_sync_openvgdb(&state.http_client, &cfg)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let ov_path = crate::metadata::openvgdb::openvgdb_path(&cfg);
+    let db = state.db.clone();
+    let filled = run_blocking(move || {
+        crate::metadata::openvgdb::backfill_metadata_from_openvgdb(&db, &ov_path)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or(0);
+    Ok(format!("{msg} · {filled} juegos enriquecidos con descripción"))
 }
 
 #[tauri::command]
@@ -1757,16 +1767,23 @@ pub fn run() {
                     }
                 }
 
-                // Paso 3: Auditar y reparar automáticamente portadas 404/hotlink bloqueadas
+                // Paso 3: Auditar y reparar automáticamente portadas 404/hotlink y poblar descripciones OpenVGDB
                 emit_status(&PreloadStatus {
                     running: true,
                     done: false,
                     completed_steps: 2,
                     total_steps: 3,
                     indexed_roms: indexed,
-                    message: "Auditando y reparando portadas…".to_string(),
+                    message: "Cargando descripciones y portadas…".to_string(),
                 });
                 let _ = run_repair_all_boxarts(&bg_client, &bg_db).await;
+                if bg_cfg.metadata.use_openvgdb {
+                    let ov_file = crate::metadata::openvgdb::openvgdb_path(&bg_cfg);
+                    if !ov_file.exists() {
+                        let _ = run_sync_openvgdb(&bg_client, &bg_cfg).await;
+                    }
+                    let _ = crate::metadata::openvgdb::backfill_metadata_from_openvgdb(&bg_db, &ov_file);
+                }
 
                 emit_status(&PreloadStatus {
                     running: false,

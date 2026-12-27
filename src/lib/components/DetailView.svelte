@@ -31,6 +31,7 @@
 	let confirmingDelete = $state(false);
 	let variants = $state<RegionVariant[]>([]);
 	let loadingVariant = $state(false);
+	let enriching = $state(false);
 
 	let meta = $derived(consoleMetaById(rom.console));
 	let accent = $derived(meta?.accent_color ?? '#00d4ff');
@@ -43,9 +44,6 @@
 			variants.find((v) => v.primary_rom_id === rom.id) ??
 			variants[0] ??
 			null
-	);
-	let totalMirrors = $derived(
-		variants.reduce((acc, v) => acc + v.sources_count, 0) || rom.sources_count || 1
 	);
 
 	// Lista unificada de idiomas disponibles entre todas las regiones/fuentes del juego
@@ -129,6 +127,7 @@
 		}
 		// Intentar enriquecer metadatos en segundo plano si faltan
 		if (!rom.description || !rom.boxart_local) {
+			enriching = true;
 			try {
 				const enriched = await api.fetchRomMetadata(rom.id);
 				rom = enriched;
@@ -136,6 +135,8 @@
 				onUpdated?.(enriched);
 			} catch {
 				// silencioso
+			} finally {
+				enriching = false;
 			}
 		}
 	});
@@ -293,12 +294,9 @@
 						{/if}
 						{#if rom.dat_verified}
 							<span class="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-3 py-1 text-xs font-bold text-emerald-300">
-								<Icon name="shield-check" size={14} /> {t('detail.verified')} {rom.dat_name ?? 'DAT'}
+								<Icon name="shield-check" size={14} /> {t('detail.verified')}
 							</span>
 						{/if}
-						<span class="rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1 text-xs font-medium text-slate-300">
-							{t('detail.autoSource')} · {selectedVariant?.fastest_source ?? 'auto'} ({totalMirrors} {totalMirrors === 1 ? t('detail.mirror') : t('detail.mirrors')})
-						</span>
 					</div>
 
 					<h1 class="text-3xl font-black tracking-tight text-white lg:text-5xl">{rom.clean_title}</h1>
@@ -486,12 +484,14 @@
 				{/if}
 
 				<!-- Sinopsis -->
-				<div class="rounded-3xl border border-white/10 bg-[#151728]/95 p-6">
-					<h2 class="mb-2 text-lg font-extrabold text-white">{t('detail.description')}</h2>
-					<p class="leading-relaxed text-slate-300">
-						{rom.description ?? t('detail.noDescription')}
-					</p>
-				</div>
+				{#if rom.description || enriching}
+					<div class="rounded-3xl border border-white/10 bg-[#151728]/95 p-6">
+						<h2 class="mb-2 text-lg font-extrabold text-white">{t('detail.description')}</h2>
+						<p class="leading-relaxed text-slate-300">
+							{rom.description ?? t('detail.loadingDescription')}
+						</p>
+					</div>
+				{/if}
 
 				<!-- Ficha técnica y hashes -->
 				<div class="grid grid-cols-1 gap-4 md:grid-cols-2">

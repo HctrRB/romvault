@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -7,10 +8,34 @@ use reqwest::Client;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::config::AppConfig;
+use crate::db::Database;
+use crate::metadata::libretro_thumbs::normalize_match_key;
 use crate::metadata::retroapi::GameMetadata;
 
 pub const OPENVGDB_DOWNLOAD_URL: &str =
     "https://github.com/OpenVGDB/OpenVGDB/releases/download/v29.0/openvgdb.zip";
+
+/// Mapea el ID de consola de ROMVault al `systemID` real dentro de `openvgdb.sqlite`.
+pub fn openvgdb_system_id(console: &str) -> Option<i64> {
+    match console {
+        "gb" => Some(19),
+        "gba" => Some(20),
+        "gbc" => Some(21),
+        "n64" => Some(23),
+        "ds" => Some(24),
+        "snes" => Some(26),
+        "ps1" => Some(38),
+        _ => None,
+    }
+}
+
+fn stripped_article_key(norm_key: &str) -> &str {
+    norm_key
+        .strip_prefix("the ")
+        .or_else(|| norm_key.strip_prefix("a "))
+        .or_else(|| norm_key.strip_prefix("an "))
+        .unwrap_or(norm_key)
+}
 
 /// Ruta local del SQLite offline de OpenVGDB (`~/.local/share/romvault/openvgdb.sqlite`).
 pub fn openvgdb_path(cfg: &AppConfig) -> PathBuf {
@@ -85,9 +110,21 @@ fn parse_year_opt(raw: Option<String>) -> Option<i32> {
         .filter(|y| (1970..=2035).contains(y))
 }
 
-/// Busca metadatos offline (<2 ms) en `openvgdb.sqlite` por SHA1, MD5, CRC32 (en MAYÚSCULAS) o título.
+/// Busca metadatos offline (<2 ms) en `openvgdb.sqlite` por SHA1, MD5, CRC32 (en MAYÚSCULAS) o título,
+/// priorizando siempre entradas que tengan `releaseDescription` no vacía.
 pub fn lookup_openvgdb(
     db_path: &Path,
+    crc32: Option<&str>,
+    md5: Option<&str>,
+    sha1: Option<&str>,
+    clean_title: &str,
+) -> Option<GameMetadata> {
+    lookup_openvgdb_for_console(db_path, None, crc32, md5, sha1, clean_title)
+}
+
+pub fn lookup_openvgdb_for_console(
+    db_path: &Path,
+    console: Option<&str>,
     crc32: Option<&str>,
     md5: Option<&str>,
     sha1: Option<&str>,
@@ -122,40 +159,234 @@ pub fn lookup_openvgdb(
         FROM ROMs r
         INNER JOIN RELEASES rel ON rel.romID = r.romID
     "#;
+    const ORDER_PREFER_DESC: &str = r#"
+        ORDER BY CASE WHEN rel.releaseDescription IS NOT NULL AND TRIM(rel.releaseDescription) != '' THEN 0 ELSE 1 END,
+                 LENGTH(COALESCE(rel.releaseDescription, '')) DESC
+        LIMIT 1
+    "#;
 
     if let Some(s) = sha1.filter(|x| !x.is_empty()) {
-        let sql = format!("{SELECT_BY_HASH} WHERE r.romHashSHA1 = ?1 LIMIT 1");
+        let sql = format!("{SELECT_BY_HASH} WHERE r.romHashSHA1 = ?1 {ORDER_PREFER_DESC}");
         if let Some(hit) = query_by(&sql, &s.to_uppercase()) {
             return Some(hit);
         }
     }
     if let Some(m) = md5.filter(|x| !x.is_empty()) {
-        let sql = format!("{SELECT_BY_HASH} WHERE r.romHashMD5 = ?1 LIMIT 1");
+        let sql = format!("{SELECT_BY_HASH} WHERE r.romHashMD5 = ?1 {ORDER_PREFER_DESC}");
         if let Some(hit) = query_by(&sql, &m.to_uppercase()) {
             return Some(hit);
         }
     }
     if let Some(c) = crc32.filter(|x| !x.is_empty()) {
-        let sql = format!("{SELECT_BY_HASH} WHERE r.romHashCRC = ?1 LIMIT 1");
+        let sql = format!("{SELECT_BY_HASH} WHERE r.romHashCRC = ?1 {ORDER_PREFER_DESC}");
         if let Some(hit) = query_by(&sql, &c.to_uppercase()) {
             return Some(hit);
         }
     }
 
     if !clean_title.trim().is_empty() {
-        let sql = r#"
-            SELECT rel.releaseDescription, rel.releaseDate, rel.releaseGenre, rel.releaseDeveloper, rel.releaseCoverFront
-            FROM RELEASES rel
-            WHERE rel.releaseTitleName LIKE ?1
-            LIMIT 1
-        "#;
+        let sys_id = console.and_then(openvgdb_system_id);
         let like = format!("%{}%", clean_title.trim());
-        if let Some(hit) = query_by(sql, &like) {
+
+        if let Some(sid) = sys_id {
+            let sql = format!(
+                "{SELECT_BY_HASH} WHERE r.systemID = ?2 AND rel.releaseTitleName LIKE ?1 {ORDER_PREFER_DESC}"
+            );
+            if let Ok(Some((desc, rd, genre, dev, cover))) = conn
+                .query_row(&sql, params![like, sid], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .optional()
+            {
+                return Some(GameMetadata {
+                    description: desc.filter(|s| !s.trim().is_empty()),
+                    year: parse_year_opt(rd),
+                    genre: genre.filter(|s| !s.trim().is_empty()),
+                    developer: dev.filter(|s| !s.trim().is_empty()),
+                    boxart_url: cover.filter(|s| s.starts_with("http")),
+                    screenshot_url: None,
+                });
+            }
+        }
+
+        let sql = format!(
+            "SELECT rel.releaseDescription, rel.releaseDate, rel.releaseGenre, rel.releaseDeveloper, rel.releaseCoverFront \
+             FROM RELEASES rel WHERE rel.releaseTitleName LIKE ?1 {ORDER_PREFER_DESC}"
+        );
+        if let Some(hit) = query_by(&sql, &like) {
             return Some(hit);
         }
     }
 
     None
+}
+
+/// Rellena en lote `description`, `year`, `genre` y `developer` en `romvault.db`
+/// usando `openvgdb.sqlite` offline (emparejamiento normalizado sin tildes ni artículos, ~80 ms).
+pub fn backfill_metadata_from_openvgdb(db: &Database, openvgdb_file: &Path) -> Result<usize> {
+    if !openvgdb_file.exists() {
+        return Ok(0);
+    }
+
+    let ov = Connection::open_with_flags(openvgdb_file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut by_sys: HashMap<(i64, String), GameMetadata> = HashMap::with_capacity(24000);
+    let mut by_global: HashMap<String, GameMetadata> = HashMap::with_capacity(24000);
+
+    {
+        let mut stmt = ov.prepare(
+            r#"
+            SELECT r.systemID, rel.releaseTitleName, rel.releaseDescription,
+                   rel.releaseDate, rel.releaseGenre, rel.releaseDeveloper
+            FROM RELEASES rel
+            INNER JOIN ROMs r ON r.romID = rel.romID
+            WHERE rel.releaseDescription IS NOT NULL AND TRIM(rel.releaseDescription) != ''
+            "#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+
+        for row in rows.flatten() {
+            let (sys_id, title_opt, desc_opt, date_opt, genre_opt, dev_opt) = row;
+            let (Some(title), Some(desc)) = (title_opt, desc_opt) else {
+                continue;
+            };
+            let desc_trimmed = desc.trim();
+            if desc_trimmed.len() < 15 {
+                continue;
+            }
+            let norm = normalize_match_key(&title);
+            if norm.is_empty() {
+                continue;
+            }
+            let stripped = stripped_article_key(&norm).to_string();
+            let meta = GameMetadata {
+                description: Some(desc_trimmed.to_string()),
+                year: parse_year_opt(date_opt),
+                genre: genre_opt.filter(|s| !s.trim().is_empty()),
+                developer: dev_opt.filter(|s| !s.trim().is_empty()),
+                boxart_url: None,
+                screenshot_url: None,
+            };
+
+            let insert_best = |map: &mut HashMap<(i64, String), GameMetadata>, k: String, m: &GameMetadata| {
+                let new_len = m.description.as_deref().map(str::len).unwrap_or(0);
+                let replace = map
+                    .get(&(sys_id, k.clone()))
+                    .map(|cur| new_len > cur.description.as_deref().map(str::len).unwrap_or(0))
+                    .unwrap_or(true);
+                if replace {
+                    map.insert((sys_id, k), m.clone());
+                }
+            };
+            insert_best(&mut by_sys, norm.clone(), &meta);
+            if stripped != norm {
+                insert_best(&mut by_sys, stripped.clone(), &meta);
+            }
+
+            let new_len = desc_trimmed.len();
+            if by_global
+                .get(&norm)
+                .map(|cur| new_len > cur.description.as_deref().map(str::len).unwrap_or(0))
+                .unwrap_or(true)
+            {
+                by_global.insert(norm, meta.clone());
+            }
+            if by_global
+                .get(&stripped)
+                .map(|cur| new_len > cur.description.as_deref().map(str::len).unwrap_or(0))
+                .unwrap_or(true)
+            {
+                by_global.insert(stripped, meta);
+            }
+        }
+    }
+
+    let missing_rows: Vec<(String, String, String, String)> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, console, clean_title, game_key FROM roms WHERE description IS NULL OR TRIM(description) = ''",
+        )?;
+        let iter = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3).unwrap_or_default(),
+            ))
+        })?;
+        Ok(iter.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+
+    let mut updates: Vec<(String, GameMetadata)> = Vec::new();
+    for (id, console, clean_title, game_key) in missing_rows {
+        let k1 = if game_key.trim().is_empty() {
+            normalize_match_key(&clean_title)
+        } else {
+            game_key
+        };
+        let k2 = stripped_article_key(&k1).to_string();
+
+        let hit = if let Some(sid) = openvgdb_system_id(&console) {
+            by_sys
+                .get(&(sid, k1.clone()))
+                .or_else(|| by_sys.get(&(sid, k2.clone())))
+                .or_else(|| by_global.get(&k1))
+                .or_else(|| by_global.get(&k2))
+        } else {
+            by_global.get(&k1).or_else(|| by_global.get(&k2))
+        };
+
+        if let Some(meta) = hit {
+            updates.push((id, meta.clone()));
+        }
+    }
+
+    if updates.is_empty() {
+        return Ok(0);
+    }
+
+    let count = updates.len();
+    db.with_conn_mut(|conn| {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                r#"
+                UPDATE roms SET
+                    description = COALESCE(NULLIF(TRIM(description), ''), ?2),
+                    year = COALESCE(year, ?3),
+                    genre = COALESCE(NULLIF(TRIM(genre), ''), ?4),
+                    developer = COALESCE(NULLIF(TRIM(developer), ''), ?5)
+                WHERE id = ?1
+                "#,
+            )?;
+            for (id, meta) in &updates {
+                stmt.execute(params![
+                    id,
+                    meta.description,
+                    meta.year,
+                    meta.genre,
+                    meta.developer,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })?;
+
+    Ok(count)
 }
 
 #[cfg(test)]

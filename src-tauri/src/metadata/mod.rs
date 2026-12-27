@@ -4,6 +4,7 @@ pub mod openvgdb;
 pub mod retroapi;
 pub mod screenscraper;
 pub mod thegamesdb;
+pub mod wikipedia;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -117,8 +118,9 @@ pub async fn enrich_rom_metadata_with_client(
     // 0. OpenVGDB SQLite local offline (<2 ms si el usuario la sincronizó)
     if config.metadata.use_openvgdb {
         let ovgdb_file = openvgdb::openvgdb_path(config);
-        if let Some(m) = openvgdb::lookup_openvgdb(
+        if let Some(m) = openvgdb::lookup_openvgdb_for_console(
             &ovgdb_file,
+            Some(&rom.console),
             rom.crc32.as_deref(),
             rom.md5.as_deref(),
             rom.sha1.as_deref(),
@@ -132,6 +134,26 @@ pub async fn enrich_rom_metadata_with_client(
             merge(&mut developer, m.developer);
             merge(&mut boxart_url, m.boxart_url);
             merge(&mut screenshot_url, m.screenshot_url);
+        }
+    }
+
+    // 0b. Wikipedia REST API gratuita sin cuenta (ES/EN — cubre Dreamcast, PS2, 3DS y juegos faltantes)
+    if description.is_none() {
+        if let Ok(Some(m)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            wikipedia::lookup_wikipedia(
+                client,
+                &config.general.language,
+                &rom.console,
+                &rom.clean_title,
+            ),
+        )
+        .await
+        {
+            merge(&mut description, m.description);
+            if year.is_none() {
+                year = m.year;
+            }
         }
     }
 
@@ -267,7 +289,24 @@ pub async fn enrich_rom_metadata_with_client(
             boxart_local.as_deref(),
             screenshot_url.as_deref(),
             screenshot_local.as_deref(),
-        )
+        )?;
+        // Propagar sinopsis, año, género y desarrollador al resto de regiones/espejos del mismo juego
+        if !rom.game_key.trim().is_empty()
+            && (description.is_some() || year.is_some() || genre.is_some() || developer.is_some())
+        {
+            let _ = conn.execute(
+                r#"
+                UPDATE roms SET
+                    description = COALESCE(NULLIF(TRIM(description), ''), ?3),
+                    year = COALESCE(year, ?4),
+                    genre = COALESCE(NULLIF(TRIM(genre), ''), ?5),
+                    developer = COALESCE(NULLIF(TRIM(developer), ''), ?6)
+                WHERE console = ?1 AND game_key = ?2
+                "#,
+                rusqlite::params![rom.console, rom.game_key, description, year, genre, developer],
+            );
+        }
+        Ok(())
     })?;
 
     db.with_conn(|conn| get_rom_by_id(conn, rom_id))?

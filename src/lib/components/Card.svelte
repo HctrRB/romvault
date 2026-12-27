@@ -2,7 +2,7 @@
 	import { onDestroy } from 'svelte';
 	import { goto } from '$app/navigation';
 	import Icon from './Icon.svelte';
-	import { api, resolveMediaSrc, formatBytes, INTEGRATED_CONSOLES, type RomEntry } from '$lib/stores/api';
+	import { api, resolveMediaSrc, formatBytes, type RomEntry } from '$lib/stores/api';
 	import { findDownloadForRom, refreshDownloads, toggleDrawer } from '$lib/stores/downloads.svelte';
 	import { t, translateDownloadStatus } from '$lib/stores/i18n.svelte';
 	import { addToast, consoleMetaById, libraryState, queueCoverRepair, updateRomInShelves } from '$lib/stores/library.svelte';
@@ -20,7 +20,6 @@
 	let meta = $derived(consoleMetaById(rom.console));
 	let accent = $derived(meta?.accent_color ?? '#00d4ff');
 	let dlTask = $derived(findDownloadForRom(rom.id));
-	let isIntegratedReady = $derived(INTEGRATED_CONSOLES.includes(rom.console));
 
 	$effect(() => {
 		const src = mediaSrc;
@@ -151,10 +150,6 @@
 				{#if rom.local_path}
 					<span class="rounded-md bg-emerald-500 px-1.5 py-0.5 text-[9px] font-black uppercase text-slate-950">
 						{t('card.ready')}
-					</span>
-				{:else if isIntegratedReady}
-					<span class="rounded-md bg-[#090a14]/90 px-1.5 py-0.5 text-[9px] font-extrabold uppercase text-[#00d4ff]">
-						{t('card.integrated')}
 					</span>
 				{/if}
 				{#if rom.dat_verified}

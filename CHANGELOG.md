@@ -37,11 +37,15 @@ Gran actualización de experiencia de usuario, configuración y calidad del cat�
   - Normalización de tildes/diacríticos (`Pokémon` = `Pokemon`), corchetes truncados sin cerrar (`[E`, `[USA`, `[Europe`), versiones multipunto (`v0.2.1`–`v0.2.3`) y discos (`Disc 1/2`), con migración automática en el arranque (`recompute_all_game_keys`).
 - **Reparación automática de portadas (`metadata/mod.rs`, `lib.rs`):**
   - Los índices de `libretro-thumbnails` se cargan primero en el arranque; las URLs 404 antiguas y los enlaces bloqueados por hotlink (`dl.vimm.net`) se reemplazan o limpian automáticamente (284 enlaces 404 y 69 hotlinks bloqueados → 0 en pruebas reales).
+- **Motor real de descripciones sin cuenta (`metadata/openvgdb.rs`, `metadata/wikipedia.rs`, `metadata/mod.rs`):**
+  - Relleno masivo offline desde `openvgdb.sqlite` en el arranque (emparejamiento normalizado por consola y título sin tildes ni artículos, propagado a todos los espejos del juego).
+  - Nueva integración gratuita con la API REST de **Wikipedia (ES / EN)** como respaldo automático para Dreamcast, PS2, 3DS y juegos no cubiertos por OpenVGDB.
+- **Interfaz limpia sin verborrea técnica fuera de Ajustes:** eliminados subtítulos y mensajes técnicos innecesarios en Inicio, Explorar, Descargas, Detalle y Reproductor (`"Descargando…"` en lugar de textos largos de estado).
 - **Corrección de claves Libretro silenciosamente ignoradas:** sustituidas `azahar_*`/`citra_use_hw_shaders`/`play_res_factor`/`snes9x_gfx_hires`/`desmume_pointer_mouse` por las claves reales verificadas en cada núcleo (`citra_resolution_factor`, `citra_use_hw_shader`, `play_res_multi`, `snes9x_hires_blend`, `desmume_firmware_language`, `mupen64plus-BilinearMode = "3point"`, etc.).
 
 ### Verificación
 - `npm run check` (`svelte-check`): 0 errores, 0 advertencias.
-- `cargo test --lib`: **60/60 tests en verde**.
+- `cargo test --lib`: **61/61 tests en verde**.
 - `cargo check --all-targets`: 0 advertencias.
 - Verificación en vivo en Wayland + auditoría SQLite: **0 portadas 404**, **0 enlaces `dl.vimm.net` bloqueados** y **0 grupos duplicados**.
 
