@@ -1,0 +1,1185 @@
+pub mod aria2;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Result};
+use futures_util::StreamExt;
+use reqwest::header::RANGE;
+use reqwest::Client;
+use tauri::{AppHandle, Emitter};
+use tokio::fs::OpenOptions;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
+
+use crate::config::AppConfig;
+use crate::db::queries::{
+    clear_finished_downloads, create_download_task, find_active_download_by_rom_id,
+    get_download_by_id, get_ranked_mirrors_for_rom, get_rom_by_id, increment_download_retry,
+    list_downloads, recover_orphaned_downloads, update_download_active_mirror,
+    update_download_progress, update_rom_status,
+};
+use crate::db::Database;
+use crate::metadata::enrich_rom_metadata_with_client;
+use crate::models::DownloadTask;
+use crate::sources::ranking::{friendly_source_name, SourceSpeedTracker};
+use crate::verify::organizer::verify_and_organize_rom;
+
+/// Gestor de cola de descargas asíncrono con límite de concurrencia, resume HTTP, reintentos y soporte `aria2c`.
+#[derive(Clone)]
+pub struct DownloadManager {
+    db: Database,
+    client: Client,
+    semaphore: Arc<Semaphore>,
+    cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl DownloadManager {
+    pub fn new(db: Database, max_concurrent: usize) -> Self {
+        let client = Client::builder()
+            .user_agent("ROMVault/0.3 (Linux; CachyOS)")
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(35))
+            .pool_max_idle_per_host(8)
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .build()
+            .unwrap_or_default();
+        Self::with_client(db, client, max_concurrent)
+    }
+
+    pub fn with_client(db: Database, client: Client, max_concurrent: usize) -> Self {
+        let _ = db.with_conn(recover_orphaned_downloads);
+        SourceSpeedTracker::load_from_db(&db);
+        Self {
+            db,
+            client,
+            semaphore: Arc::new(Semaphore::new(max_concurrent.clamp(1, 6))),
+            cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn list(&self) -> Result<Vec<DownloadTask>> {
+        self.db.with_conn(list_downloads)
+    }
+
+    pub fn clear_finished(&self) -> Result<usize> {
+        self.db.with_conn(clear_finished_downloads)
+    }
+
+    fn has_active_worker(&self, download_id: &str) -> bool {
+        self.cancel_flags
+            .lock()
+            .map(|m| m.contains_key(download_id))
+            .unwrap_or(false)
+    }
+
+    pub fn enqueue(&self, app: AppHandle, config: AppConfig, rom_id: &str) -> Result<DownloadTask> {
+        // Revisar si ya existe una descarga para esta ROM (consulta indexada O(1))
+        let existing_opt = self
+            .db
+            .with_conn(|conn| find_active_download_by_rom_id(conn, rom_id))?;
+
+        if let Some(existing) = existing_opt {
+            if matches!(existing.status.as_str(), "queued" | "downloading" | "verifying")
+                && self.has_active_worker(&existing.id)
+            {
+                return Ok(existing);
+            }
+
+            // Reutilizar tarea huérfana/pausada/fallida y arrancar un worker real
+            let rom = self
+                .db
+                .with_conn(|conn| get_rom_by_id(conn, rom_id))?
+                .ok_or_else(|| anyhow!("ROM no encontrada: {rom_id}"))?;
+
+            let reset_bytes = if existing.status == "error" {
+                0
+            } else {
+                existing.downloaded_bytes
+            };
+
+            self.db.with_conn(|conn| {
+                update_download_progress(
+                    conn,
+                    &existing.id,
+                    reset_bytes,
+                    existing.total_bytes,
+                    0,
+                    None,
+                    "queued",
+                    None,
+                )?;
+                update_rom_status(conn, &rom.id, "queued")?;
+                Ok(())
+            })?;
+            self.emit_task(&app, "download-progress", &existing.id);
+            self.spawn_worker(
+                app,
+                config,
+                existing.id.clone(),
+                rom.torrent_path.clone(),
+                rom.torrent_file_index,
+            );
+            return self
+                .db
+                .with_conn(|conn| get_download_by_id(conn, &existing.id))?
+                .ok_or_else(|| anyhow!("No se pudo recuperar la descarga"));
+        }
+
+        let rom = self
+            .db
+            .with_conn(|conn| get_rom_by_id(conn, rom_id))?
+            .ok_or_else(|| anyhow!("ROM no encontrada: {rom_id}"))?;
+
+        let target_url = rom
+            .download_url
+            .clone()
+            .or_else(|| rom.torrent_path.clone())
+            .ok_or_else(|| anyhow!("Esta ROM no tiene URL de descarga ni archivo torrent asociado"))?;
+
+        let task = self
+            .db
+            .with_conn(|conn| create_download_task(conn, &rom, &target_url))?;
+
+        self.emit_task(&app, "download-progress", &task.id);
+        self.spawn_worker(app, config, task.id.clone(), rom.torrent_path.clone(), rom.torrent_file_index);
+        Ok(task)
+    }
+
+    pub fn pause(&self, app: &AppHandle, download_id: &str) -> Result<()> {
+        if let Some(flag) = self.cancel_flags.lock().ok().and_then(|m| m.get(download_id).cloned()) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.db.with_conn(|conn| {
+            if let Some(t) = get_download_by_id(conn, download_id)? {
+                update_download_progress(
+                    conn,
+                    download_id,
+                    t.downloaded_bytes,
+                    t.total_bytes,
+                    0,
+                    None,
+                    "paused",
+                    None,
+                )?;
+                update_rom_status(conn, &t.rom_id, "paused")?;
+            }
+            Ok(())
+        })?;
+        self.emit_task(app, "download-progress", download_id);
+        Ok(())
+    }
+
+    pub fn cancel(&self, app: &AppHandle, config: &AppConfig, download_id: &str) -> Result<()> {
+        if let Some(flag) = self.cancel_flags.lock().ok().and_then(|m| m.get(download_id).cloned()) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        let part_to_remove = self.db.with_conn(|conn| {
+            if let Some(t) = get_download_by_id(conn, download_id)? {
+                update_download_progress(
+                    conn,
+                    download_id,
+                    t.downloaded_bytes,
+                    t.total_bytes,
+                    0,
+                    None,
+                    "cancelled",
+                    Some("Cancelada por el usuario"),
+                )?;
+                update_rom_status(conn, &t.rom_id, "remote")?;
+                let safe_name = sanitize_dl_filename(&t.file_name);
+                return Ok(Some(
+                    AppConfig::expand_path(&config.paths.downloads_dir)
+                        .join(&t.console)
+                        .join(format!("{safe_name}.part")),
+                ));
+            }
+            Ok(None)
+        })?;
+        if let Some(p) = part_to_remove {
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        self.emit_task(app, "download-progress", download_id);
+        Ok(())
+    }
+
+    pub fn resume(&self, app: AppHandle, config: AppConfig, download_id: &str) -> Result<DownloadTask> {
+        let task = self
+            .db
+            .with_conn(|conn| get_download_by_id(conn, download_id))?
+            .ok_or_else(|| anyhow!("Descarga no encontrada: {download_id}"))?;
+        let rom = self
+            .db
+            .with_conn(|conn| get_rom_by_id(conn, &task.rom_id))?
+            .ok_or_else(|| anyhow!("ROM asociada no encontrada"))?;
+
+        self.db.with_conn(|conn| {
+            update_download_progress(
+                conn,
+                download_id,
+                task.downloaded_bytes,
+                task.total_bytes,
+                0,
+                None,
+                "queued",
+                None,
+            )?;
+            update_rom_status(conn, &rom.id, "queued")?;
+            Ok(())
+        })?;
+
+        self.spawn_worker(app, config, task.id.clone(), rom.torrent_path, rom.torrent_file_index);
+        self.db
+            .with_conn(|conn| get_download_by_id(conn, download_id))?
+            .ok_or_else(|| anyhow!("No se pudo recuperar la descarga"))
+    }
+
+    pub fn retry(&self, app: AppHandle, config: AppConfig, download_id: &str) -> Result<DownloadTask> {
+        let task = self
+            .db
+            .with_conn(|conn| get_download_by_id(conn, download_id))?
+            .ok_or_else(|| anyhow!("Descarga no encontrada: {download_id}"))?;
+        let rom = self
+            .db
+            .with_conn(|conn| get_rom_by_id(conn, &task.rom_id))?
+            .ok_or_else(|| anyhow!("ROM asociada no encontrada"))?;
+
+        self.db.with_conn(|conn| {
+            increment_download_retry(conn, download_id)?;
+            update_download_progress(
+                conn,
+                download_id,
+                0,
+                task.total_bytes,
+                0,
+                None,
+                "queued",
+                None,
+            )?;
+            update_rom_status(conn, &rom.id, "queued")?;
+            Ok(())
+        })?;
+        self.emit_task(&app, "download-progress", download_id);
+
+        self.spawn_worker(app, config, task.id.clone(), rom.torrent_path, rom.torrent_file_index);
+        self.db
+            .with_conn(|conn| get_download_by_id(conn, download_id))?
+            .ok_or_else(|| anyhow!("No se pudo recuperar la descarga"))
+    }
+
+    fn emit_task(&self, app: &AppHandle, event: &str, download_id: &str) {
+        if let Ok(Some(t)) = self.db.with_conn(|conn| get_download_by_id(conn, download_id)) {
+            let _ = app.emit(event, &t);
+        }
+    }
+
+    fn spawn_worker(
+        &self,
+        app: AppHandle,
+        config: AppConfig,
+        download_id: String,
+        torrent_path: Option<String>,
+        torrent_file_index: Option<i32>,
+    ) {
+        let manager = self.clone();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.cancel_flags.lock() {
+            map.insert(download_id.clone(), cancel_flag.clone());
+        }
+
+        tauri::async_runtime::spawn(async move {
+            let _permit = manager.semaphore.acquire().await.ok();
+            if cancel_flag.load(Ordering::Relaxed) {
+                return;
+            }
+
+            let Ok(Some(task)) = manager.db.with_conn(|conn| get_download_by_id(conn, &download_id)) else {
+                return;
+            };
+
+            let dl_dir = AppConfig::expand_path(&config.paths.downloads_dir).join(&task.console);
+            let _ = std::fs::create_dir_all(&dl_dir);
+
+            let has_ps1_bios = if task.console == "ps1" {
+                let bios_dir = dirs::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("/tmp"))
+                    .join("Games/BIOS");
+                crate::player::find_bios_for_console(&bios_dir, "ps1").is_some()
+            } else {
+                false
+            };
+
+            struct MirrorCandidate {
+                source: String,
+                url: String,
+                torrent_path: Option<String>,
+                torrent_file_index: Option<i32>,
+                file_name: String,
+            }
+
+            let db_mirrors = manager
+                .db
+                .with_conn(|conn| get_ranked_mirrors_for_rom(conn, &task.rom_id, has_ps1_bios))
+                .unwrap_or_default();
+
+            let mut queue: Vec<MirrorCandidate> = db_mirrors
+                .into_iter()
+                .filter_map(|m| {
+                    let u = m.download_url.clone().or_else(|| m.torrent_path.clone())?;
+                    Some(MirrorCandidate {
+                        source: m.source,
+                        url: u,
+                        torrent_path: m.torrent_path,
+                        torrent_file_index: m.torrent_file_index,
+                        file_name: m.file_name,
+                    })
+                })
+                .collect();
+
+            if queue.is_empty() {
+                queue.push(MirrorCandidate {
+                    source: task.source.clone(),
+                    url: task.url.clone(),
+                    torrent_path: torrent_path.clone(),
+                    torrent_file_index,
+                    file_name: task.file_name.clone(),
+                });
+            }
+
+            let mut tried_urls: HashSet<String> = HashSet::new();
+            let mut tried_live_fallback = false;
+            let mut last_error: Option<anyhow::Error> = None;
+            let mut completed_ok = false;
+
+            while !completed_ok {
+                let candidate = if !queue.is_empty() {
+                    let c = queue.remove(0);
+                    if !tried_urls.insert(c.url.clone()) {
+                        continue;
+                    }
+                    c
+                } else if !tried_live_fallback {
+                    tried_live_fallback = true;
+                    let _ = manager.db.with_conn(|conn| {
+                        let t = get_download_by_id(conn, &download_id)?;
+                        let (dl_b, tot_b) =
+                            t.map(|x| (x.downloaded_bytes, x.total_bytes)).unwrap_or((0, 0));
+                        update_download_progress(
+                            conn,
+                            &download_id,
+                            dl_b,
+                            tot_b,
+                            0,
+                            None,
+                            "downloading",
+                            Some("Buscando espejo alternativo automático…"),
+                        )?;
+                        Ok(())
+                    });
+                    manager.emit_task(&app, "download-progress", &download_id);
+
+                    let failed_ref = last_error
+                        .as_ref()
+                        .map(|_| task.url.as_str())
+                        .unwrap_or(task.url.as_str());
+                    if let Some((m_source, m_url)) = manager
+                        .find_mirror_url(&config, &task.console, &task.title, failed_ref, &tried_urls)
+                        .await
+                    {
+                        tried_urls.insert(m_url.clone());
+                        MirrorCandidate {
+                            source: m_source,
+                            url: m_url,
+                            torrent_path: None,
+                            torrent_file_index: None,
+                            file_name: task.file_name.clone(),
+                        }
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                };
+
+                let friendly = friendly_source_name(&candidate.source);
+                let is_fallback = tried_urls.len() > 1;
+                let status_msg = if is_fallback {
+                    format!("Fallback automático: probando {friendly}…")
+                } else {
+                    format!("Conectando con {friendly}…")
+                };
+
+                let _ = manager.db.with_conn(|conn| {
+                    update_download_active_mirror(conn, &download_id, &candidate.source, &candidate.url)?;
+                    update_download_progress(
+                        conn,
+                        &download_id,
+                        0,
+                        task.total_bytes,
+                        0,
+                        None,
+                        "downloading",
+                        Some(&status_msg),
+                    )?;
+                    Ok(())
+                });
+                manager.emit_task(&app, "download-progress", &download_id);
+
+                let safe_name = sanitize_dl_filename(&candidate.file_name);
+                let dest_path = dl_dir.join(&safe_name);
+                let part_path = dl_dir.join(format!("{safe_name}.part"));
+                let mirror_max_retries = 2usize;
+                let mut attempt = 0usize;
+                let mut mirror_succeeded = false;
+
+                while attempt < mirror_max_retries {
+                    attempt += 1;
+                    let started_at = Instant::now();
+                    let res = if let Some(ref tpath) = candidate.torrent_path {
+                        manager
+                            .run_aria2_download(
+                                &app,
+                                &config,
+                                &download_id,
+                                tpath,
+                                candidate.torrent_file_index.unwrap_or(1),
+                                &dl_dir,
+                                cancel_flag.clone(),
+                            )
+                            .await
+                            .map(|_| find_downloaded_file(&dl_dir, &safe_name).unwrap_or_else(|| dest_path.clone()))
+                    } else {
+                        manager
+                            .run_http_download(
+                                &app,
+                                &config,
+                                &download_id,
+                                &candidate.url,
+                                &task.console,
+                                &task.title,
+                                &part_path,
+                                &dest_path,
+                                cancel_flag.clone(),
+                            )
+                            .await
+                            .map(|_| dest_path.clone())
+                    };
+
+                    match res {
+                        Ok(raw_final_file) => {
+                            let console_norm = task.console.clone();
+                            let rf_clone = raw_final_file.clone();
+                            let final_file = tokio::task::spawn_blocking(move || {
+                                crate::verify::organizer::normalize_rom_archive_on_disk(&console_norm, &rf_clone)
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or(raw_final_file);
+
+                            let elapsed_ms = started_at.elapsed().as_millis().max(1) as u64;
+                            let file_size = std::fs::metadata(&final_file)
+                                .map(|m| m.len() as i64)
+                                .unwrap_or(task.total_bytes);
+                            let speed_bps = if file_size > 0 {
+                                ((file_size as u128) * 1000 / (elapsed_ms as u128)) as u64
+                            } else {
+                                0
+                            };
+                            SourceSpeedTracker::record_success(
+                                &manager.db,
+                                &candidate.source,
+                                speed_bps,
+                                elapsed_ms.min(2000),
+                            );
+
+                            let _ = manager.db.with_conn(|conn| {
+                                update_download_progress(
+                                    conn,
+                                    &download_id,
+                                    file_size,
+                                    file_size,
+                                    0,
+                                    Some(0),
+                                    "verifying",
+                                    None,
+                                )?;
+                                update_rom_status(conn, &task.rom_id, "verifying")?;
+                                Ok(())
+                            });
+                            manager.emit_task(&app, "download-progress", &download_id);
+
+                            // Verificación automática + renombrado + organización
+                            let mut saved_path_str = final_file.to_string_lossy().to_string();
+                            let mut verified_ok = false;
+                            if config.downloads.verify_after_download {
+                                match verify_and_organize_rom(
+                                    &manager.db,
+                                    &config,
+                                    &task.rom_id,
+                                    &final_file,
+                                )
+                                .await
+                                {
+                                    Ok(vr) => {
+                                        verified_ok = true;
+                                        if let Some(fp) = vr.final_path {
+                                            saved_path_str = fp;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("Error verificando ROM {}: {e}", task.rom_id);
+                                    }
+                                }
+                            }
+
+                            // Garantizar SIEMPRE que local_path y status='downloaded' queden guardados en SQLite
+                            if !verified_ok {
+                                let fname = final_file
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(&candidate.file_name)
+                                    .to_string();
+                                let _ = manager.db.with_conn(|conn| {
+                                    conn.execute(
+                                        "UPDATE roms SET local_path = ?2, file_name = ?3, file_size = CASE WHEN ?4 > 0 THEN ?4 ELSE file_size END, status = 'downloaded', updated_at = ?5 WHERE id = ?1",
+                                        rusqlite::params![
+                                            task.rom_id,
+                                            saved_path_str,
+                                            fname,
+                                            file_size,
+                                            chrono::Utc::now().to_rfc3339()
+                                        ],
+                                    )?;
+                                    Ok(())
+                                });
+                            }
+
+                            // Metadatos y portada en caché local (reutilizando pool HTTP/2 compartido)
+                            let _ = enrich_rom_metadata_with_client(
+                                &manager.client,
+                                &manager.db,
+                                &config,
+                                &task.rom_id,
+                            )
+                            .await;
+
+                            let _ = manager.db.with_conn(|conn| {
+                                update_download_progress(
+                                    conn,
+                                    &download_id,
+                                    file_size,
+                                    file_size,
+                                    0,
+                                    Some(0),
+                                    "completed",
+                                    None,
+                                )?;
+                                update_rom_status(conn, &task.rom_id, "downloaded")?;
+                                Ok(())
+                            });
+                            manager.emit_task(&app, "download-completed", &download_id);
+                            mirror_succeeded = true;
+                            completed_ok = true;
+                            break;
+                        }
+                        Err(e) => {
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                completed_ok = true;
+                                break;
+                            }
+                            let err_str = e.to_string();
+                            let err_low = err_str.to_lowercase();
+                            let is_permanent = err_low.contains("403")
+                                || err_low.contains("404")
+                                || err_low.contains("restringido")
+                                || err_low.contains("html")
+                                || err_low.contains("no se encontró espejo");
+
+                            last_error = Some(e);
+
+                            if !is_permanent && attempt < mirror_max_retries && candidate.torrent_path.is_none() {
+                                let _ = manager.db.with_conn(|conn| {
+                                    increment_download_retry(conn, &download_id)?;
+                                    let t = get_download_by_id(conn, &download_id)?;
+                                    let (dl_b, tot_b) =
+                                        t.map(|x| (x.downloaded_bytes, x.total_bytes)).unwrap_or((0, 0));
+                                    update_download_progress(
+                                        conn,
+                                        &download_id,
+                                        dl_b,
+                                        tot_b,
+                                        0,
+                                        None,
+                                        "downloading",
+                                        Some(&format!("Reintento rápido en {friendly} ({attempt}/{mirror_max_retries})…")),
+                                    )?;
+                                    Ok(())
+                                });
+                                manager.emit_task(&app, "download-progress", &download_id);
+                                tokio::time::sleep(Duration::from_millis(800)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if !mirror_succeeded && !cancel_flag.load(Ordering::Relaxed) {
+                    SourceSpeedTracker::record_failure(&manager.db, &candidate.source);
+                    let _ = std::fs::remove_file(&part_path);
+                }
+            }
+
+            if !completed_ok && !cancel_flag.load(Ordering::Relaxed) {
+                let err_msg = last_error
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "Ningún espejo respondió correctamente".to_string());
+                let _ = manager.db.with_conn(|conn| {
+                    let t = get_download_by_id(conn, &download_id)?;
+                    let (dl_b, tot_b) =
+                        t.map(|x| (x.downloaded_bytes, x.total_bytes)).unwrap_or((0, 0));
+                    update_download_progress(
+                        conn,
+                        &download_id,
+                        dl_b,
+                        tot_b,
+                        0,
+                        None,
+                        "error",
+                        Some(&err_msg),
+                    )?;
+                    update_rom_status(conn, &task.rom_id, "error")?;
+                    Ok(())
+                });
+                manager.emit_task(&app, "download-error", &download_id);
+            }
+
+            if let Ok(mut map) = manager.cancel_flags.lock() {
+                map.remove(&download_id);
+            }
+        });
+    }
+
+    async fn run_aria2_download(
+        &self,
+        app: &AppHandle,
+        config: &AppConfig,
+        download_id: &str,
+        torrent_path: &str,
+        file_index: i32,
+        out_dir: &PathBuf,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let db = self.db.clone();
+        let app_clone = app.clone();
+        let dl_id = download_id.to_string();
+        let manager = self.clone();
+
+        aria2::download_torrent_single_file(
+            &config.downloads.aria2_path,
+            torrent_path,
+            file_index,
+            out_dir,
+            cancel_flag,
+            move |p| {
+                let eta = p.eta_seconds;
+                let _ = db.with_conn(|conn| {
+                    update_download_progress(
+                        conn,
+                        &dl_id,
+                        p.downloaded_bytes as i64,
+                        p.total_bytes as i64,
+                        p.speed_bps,
+                        eta,
+                        "downloading",
+                        None,
+                    )
+                });
+                manager.emit_task(&app_clone, "download-progress", &dl_id);
+            },
+        )
+        .await
+    }
+
+    /// Busca un espejo directo alternativo en orden rápido: JSON Feeds (FC2) -> Retrostic CDN -> Vimm's Lair -> Archive.org.
+    async fn find_mirror_url(
+        &self,
+        config: &AppConfig,
+        console: &str,
+        title: &str,
+        failed_url: &str,
+        skip_urls: &HashSet<String>,
+    ) -> Option<(String, String)> {
+        use crate::sources::RomSource;
+        let q = crate::models::SearchQuery {
+            text: title.to_string(),
+            console: Some(console.to_string()),
+            limit: Some(5),
+            ..Default::default()
+        };
+
+        // 1. JSON Feeds (incluye fightcade.download desde FC2 JSON)
+        let jf = crate::sources::json_feed::JsonFeedSource::with_client(
+            self.client.clone(),
+            self.db.clone(),
+            config,
+        );
+        if let Ok(Ok(hits)) = tokio::time::timeout(Duration::from_secs(6), jf.search(&q)).await {
+            if let Some(u) = hits
+                .into_iter()
+                .filter_map(|r| r.download_url)
+                .find(|u| u.starts_with("https://") && u != failed_url && !skip_urls.contains(u))
+            {
+                return Some(("json_feeds".to_string(), u));
+            }
+        }
+
+        // 2. Retrostic CDN (descarga directa ZIP sin CAPTCHA)
+        if config.sources.enable_retrostic {
+            let retro = crate::sources::retrostic::RetrosticSource::new(self.client.clone());
+            if let Ok(Ok(hits)) = tokio::time::timeout(Duration::from_secs(6), retro.search(&q)).await {
+                if let Some(ru) = hits
+                    .into_iter()
+                    .filter_map(|r| r.download_url)
+                    .find(|u| u.starts_with("retrostic://") && u != failed_url && !skip_urls.contains(u))
+                {
+                    return Some(("retrostic".to_string(), ru));
+                }
+            }
+        }
+
+        // 3. Vimm's Lair
+        if config.sources.enable_vimm {
+            let vimm = crate::sources::vimm::VimmSource::new(self.client.clone());
+            if let Ok(Ok(hits)) = tokio::time::timeout(Duration::from_secs(6), vimm.search(&q)).await {
+                if let Some(vid) = hits
+                    .into_iter()
+                    .filter_map(|r| r.download_url)
+                    .find(|u| u.starts_with("vimm://vault/") && u != failed_url && !skip_urls.contains(u))
+                {
+                    return Some(("vimm".to_string(), vid));
+                }
+            }
+        }
+
+        // 4. Otra colección de Archive.org distinta a la URL fallida
+        if config.sources.enable_archive_org {
+            let ia = crate::sources::archive_org::ArchiveOrgSource::with_shared(
+                self.client.clone(),
+                self.db.clone(),
+                config,
+                crate::sources::archive_org::new_memory_cache(),
+            );
+            if let Ok(Ok(hits)) = tokio::time::timeout(Duration::from_secs(6), ia.search(&q)).await {
+                if let Some(u) = hits
+                    .into_iter()
+                    .filter_map(|r| r.download_url)
+                    .find(|u| u.starts_with("https://") && u != failed_url && !skip_urls.contains(u))
+                {
+                    return Some(("archive_org".to_string(), u));
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Descarga HTTP/S3 (con resolución automática para `retrostic://`, `vimm://`, `wowroms://`, `romsfun://` y `webretro://`) y resume `Range`.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_http_download(
+        &self,
+        app: &AppHandle,
+        config: &AppConfig,
+        download_id: &str,
+        url: &str,
+        console: &str,
+        title: &str,
+        part_path: &PathBuf,
+        dest_path: &PathBuf,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let (resolved_url, referer): (String, Option<String>) = if let Some(rest) =
+            url.strip_prefix("retrostic://")
+        {
+            let (slug, rom_slug) = rest
+                .split_once('/')
+                .ok_or_else(|| anyhow!("URL retrostic:// inválida: {url}"))?;
+            let (u, ref_url) = crate::sources::retrostic::RetrosticSource::resolve_download(
+                &self.client,
+                slug,
+                rom_slug,
+            )
+            .await?;
+            (u, Some(ref_url))
+        } else if let Some(vault_id) = url.strip_prefix("vimm://vault/") {
+            let (u, ref_url) = crate::sources::vimm::VimmSource::resolve_download(&self.client, vault_id).await?;
+            (u, Some(ref_url))
+        } else if url.starts_with("wowroms://")
+            || url.starts_with("webretro://")
+            || url.starts_with("romsfun://")
+        {
+            let label = if url.starts_with("webretro://") {
+                "WebRetro"
+            } else if url.starts_with("romsfun://") {
+                "RomsFun"
+            } else {
+                "WowROMs"
+            };
+            let empty = HashSet::new();
+            let (_, mirror) = self
+                .find_mirror_url(config, console, title, url, &empty)
+                .await
+                .ok_or_else(|| anyhow!("No se encontró espejo directo para '{title}' desde {label}."))?;
+            if let Some(rest) = mirror.strip_prefix("retrostic://") {
+                let (slug, rom_slug) = rest
+                    .split_once('/')
+                    .ok_or_else(|| anyhow!("URL retrostic:// inválida: {mirror}"))?;
+                let (u, ref_url) = crate::sources::retrostic::RetrosticSource::resolve_download(
+                    &self.client,
+                    slug,
+                    rom_slug,
+                )
+                .await?;
+                (u, Some(ref_url))
+            } else if let Some(vid) = mirror.strip_prefix("vimm://vault/") {
+                let (u, ref_url) = crate::sources::vimm::VimmSource::resolve_download(&self.client, vid).await?;
+                (u, Some(ref_url))
+            } else {
+                (mirror, None)
+            }
+        } else {
+            (url.to_string(), None)
+        };
+
+        self.execute_with_emit(
+            app,
+            download_id,
+            &resolved_url,
+            referer.as_deref(),
+            part_path,
+            dest_path,
+            cancel_flag,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_with_emit(
+        &self,
+        app: &AppHandle,
+        download_id: &str,
+        url: &str,
+        referer: Option<&str>,
+        part_path: &PathBuf,
+        dest_path: &PathBuf,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let db = self.db.clone();
+        let app_clone = app.clone();
+        let dl_id = download_id.to_string();
+        let manager = self.clone();
+
+        execute_http_download_with_resume_and_referer(
+            &self.client,
+            url,
+            referer,
+            part_path,
+            dest_path,
+            cancel_flag,
+            move |downloaded, total, speed_bps, eta| {
+                let _ = db.with_conn(|conn| {
+                    update_download_progress(
+                        conn,
+                        &dl_id,
+                        downloaded as i64,
+                        total as i64,
+                        speed_bps,
+                        eta,
+                        "downloading",
+                        None,
+                    )
+                });
+                manager.emit_task(&app_clone, "download-progress", &dl_id);
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+/// Motor reutilizable de descarga HTTP/S3 con soporte real de `Range` (resume sobre `.part`).
+pub async fn execute_http_download_with_resume<F>(
+    client: &Client,
+    url: &str,
+    part_path: &PathBuf,
+    dest_path: &PathBuf,
+    cancel_flag: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<u64>
+where
+    F: FnMut(u64, u64, u64, Option<u64>) + Send,
+{
+    execute_http_download_with_resume_and_referer(
+        client,
+        url,
+        None,
+        part_path,
+        dest_path,
+        cancel_flag,
+        on_progress,
+    )
+    .await
+}
+
+/// Igual que `execute_http_download_with_resume`, aceptando cabecera `Referer` opcional (para Vimm's Lair).
+pub async fn execute_http_download_with_resume_and_referer<F>(
+    client: &Client,
+    url: &str,
+    referer: Option<&str>,
+    part_path: &PathBuf,
+    dest_path: &PathBuf,
+    cancel_flag: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<u64>
+where
+    F: FnMut(u64, u64, u64, Option<u64>) + Send,
+{
+    if let Some(parent) = part_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let existing_bytes = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+
+    let mut req = client.get(url);
+    if let Some(r) = referer {
+        req = req
+            .header(reqwest::header::REFERER, r)
+            .header(
+                reqwest::header::USER_AGENT,
+                "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
+            );
+    }
+    if existing_bytes > 0 {
+        req = req.header(RANGE, format!("bytes={existing_bytes}-"));
+    }
+
+    let resp = req.send().await?;
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(anyhow!(
+            "Archivo restringido por el servidor (HTTP {status}). Prueba otra colección o fuente."
+        ));
+    }
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        if existing_bytes > 0 {
+            // El archivo .part ya está completo
+            if std::fs::rename(part_path, dest_path).is_err() {
+                std::fs::copy(part_path, dest_path)?;
+                let _ = std::fs::remove_file(part_path);
+            }
+            on_progress(existing_bytes, existing_bytes, 0, Some(0));
+            return Ok(existing_bytes);
+        } else {
+            let _ = std::fs::remove_file(part_path);
+            return Err(anyhow!("Archivo temporal vacío rechazado por el servidor (HTTP 416)"));
+        }
+    }
+    if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(anyhow!("Error HTTP {status} al descargar {url}"));
+    }
+    if content_type.contains("text/html") {
+        let _ = std::fs::remove_file(part_path);
+        return Err(anyhow!(
+            "El servidor devolvió una página HTML en lugar de la ROM"
+        ));
+    }
+
+    let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT && existing_bytes > 0;
+    let mut downloaded = if resumed { existing_bytes } else { 0u64 };
+
+    let content_len = resp.content_length().unwrap_or(0);
+    let total = if resumed {
+        existing_bytes + content_len
+    } else {
+        content_len
+    };
+
+    let mut file = if resumed {
+        OpenOptions::new().create(true).append(true).open(part_path).await?
+    } else {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(part_path)
+            .await?
+    };
+
+    on_progress(downloaded, total, 0, None);
+
+    let mut stream = resp.bytes_stream();
+    let mut last_tick = Instant::now();
+    let mut bytes_since_tick = 0u64;
+    let mut smooth_speed = 0.0f64;
+
+    loop {
+        let next_item = match tokio::time::timeout(Duration::from_secs(35), stream.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => {
+                let _ = file.flush().await;
+                return Err(anyhow!(
+                    "Tiempo de espera agotado recibiendo datos del servidor (35s sin respuesta)"
+                ));
+            }
+        };
+
+        if cancel_flag.load(Ordering::Relaxed) {
+            file.flush().await?;
+            return Err(anyhow!("Descarga pausada o cancelada"));
+        }
+
+        let chunk = next_item?;
+        if downloaded == 0 && looks_like_html_bytes(&chunk) {
+            drop(file);
+            let _ = std::fs::remove_file(part_path);
+            return Err(anyhow!(
+                "El servidor devolvió una página HTML en lugar de la ROM"
+            ));
+        }
+
+        file.write_all(&chunk).await?;
+        let len = chunk.len() as u64;
+        downloaded += len;
+        bytes_since_tick += len;
+
+        let elapsed = last_tick.elapsed().as_secs_f64();
+        if elapsed >= 0.35 {
+            let inst_speed = bytes_since_tick as f64 / elapsed;
+            smooth_speed = if smooth_speed == 0.0 {
+                inst_speed
+            } else {
+                smooth_speed * 0.65 + inst_speed * 0.35
+            };
+            let speed_bps = smooth_speed as u64;
+            let eta = if total > downloaded && speed_bps > 0 {
+                Some((total - downloaded) / speed_bps)
+            } else {
+                None
+            };
+
+            on_progress(downloaded, total, speed_bps, eta);
+            last_tick = Instant::now();
+            bytes_since_tick = 0;
+        }
+    }
+
+    file.flush().await?;
+    drop(file);
+
+    if downloaded == 0 {
+        let _ = std::fs::remove_file(part_path);
+        return Err(anyhow!("La descarga devolvió 0 bytes desde {url}"));
+    }
+
+    if std::fs::rename(part_path, dest_path).is_err() {
+        std::fs::copy(part_path, dest_path)?;
+        let _ = std::fs::remove_file(part_path);
+    }
+
+    on_progress(downloaded, total.max(downloaded), 0, Some(0));
+    Ok(downloaded)
+}
+
+/// Helper reutilizable para descargar un archivo HTTP directo sin cola (usado en pruebas de integración).
+pub async fn download_direct_to_path(client: &Client, url: &str, dest: &PathBuf) -> Result<u64> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let resp = client.get(url).send().await?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("HTTP {} en {url}", resp.status()));
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(dest)
+        .await?;
+    let mut stream = resp.bytes_stream();
+    let mut total = 0u64;
+    while let Some(chunk) = stream.next().await {
+        let b = chunk?;
+        file.write_all(&b).await?;
+        total += b.len() as u64;
+    }
+    file.flush().await?;
+    Ok(total)
+}
+
+/// Detecta respuestas HTML de error/anti-hotlink disfrazadas de código HTTP 200.
+pub fn looks_like_html_bytes(chunk: &[u8]) -> bool {
+    let trimmed = chunk
+        .iter()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(32)
+        .copied()
+        .collect::<Vec<u8>>();
+    let head = String::from_utf8_lossy(&trimmed).to_lowercase();
+    head.starts_with("<!doctype html") || head.starts_with("<html") || head.starts_with("<h1>")
+}
+
+fn sanitize_dl_filename(name: &str) -> String {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    base.chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect::<String>()
+}
+
+fn find_downloaded_file(dir: &PathBuf, target_name: &str) -> Option<PathBuf> {
+    find_downloaded_file_inner(dir, target_name, 0)
+}
+
+fn find_downloaded_file_inner(dir: &PathBuf, target_name: &str, depth: usize) -> Option<PathBuf> {
+    if depth > 5 {
+        return None;
+    }
+    let direct = dir.join(target_name);
+    if direct.exists() {
+        return Some(direct);
+    }
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        if p.is_symlink() {
+            continue;
+        }
+        if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some(target_name) {
+            return Some(p);
+        }
+        if p.is_dir() {
+            if let Some(found) = find_downloaded_file_inner(&p, target_name, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}

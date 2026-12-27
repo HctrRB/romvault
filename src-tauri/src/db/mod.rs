@@ -1,0 +1,310 @@
+pub mod queries;
+pub mod schema;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use rusqlite::Connection;
+
+/// Contenedor compartido y thread-safe de la conexión SQLite.
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(path)?;
+        schema::init_schema(&conn)?;
+        let _ = queries::backfill_game_keys(&mut conn);
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        schema::init_schema(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn with_conn<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&Connection) -> Result<R>,
+    {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Bloqueo de base de datos envenenado"))?;
+        f(&guard)
+    }
+
+    pub fn with_conn_mut<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut Connection) -> Result<R>,
+    {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Bloqueo de base de datos envenenado"))?;
+        f(&mut guard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{RemoteRom, SearchQuery};
+    use queries::{
+        find_dat_match, find_duplicate_by_hash, query_roms, replace_dat_entries,
+        update_rom_hashes_and_verification, upsert_remote_rom, DatEntry,
+    };
+
+    #[test]
+    fn prueba_crud_roms_dats_y_duplicados_sqlite() {
+        let db = Database::in_memory().unwrap();
+        let remote = RemoteRom {
+            source: "archive_org".into(),
+            source_id: "snesromsetcompleate".into(),
+            console: "snes".into(),
+            title: "Chrono Trigger (USA).zip".into(),
+            clean_title: "Chrono Trigger".into(),
+            file_name: "Chrono Trigger (USA).zip".into(),
+            file_size: 4_000_000,
+            region: Some("USA".into()),
+            language: Some("En".into()),
+            year: Some(1995),
+            genre: Some("RPG".into()),
+            download_url: Some("https://archive.org/download/snesromsetcompleate/Chrono.zip".into()),
+            torrent_path: None,
+            torrent_file_index: None,
+            crc32: Some("2d206bf7".into()),
+            md5: Some("a2bc447961e52fd2227baed164f729dc".into()),
+            sha1: Some("de5e7b0e8b3a8b34e2a0c0916d3e7f8a1b2c3d4e".into()),
+            boxart_url: None,
+            screenshot_url: None,
+        };
+
+        let saved = db.with_conn(|c| upsert_remote_rom(c, &remote)).unwrap();
+        assert_eq!(saved.clean_title, "Chrono Trigger");
+
+        let found = db
+            .with_conn(|c| {
+                query_roms(
+                    c,
+                    &SearchQuery {
+                        text: "Chrono".into(),
+                        console: Some("snes".into()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!(found.len(), 1);
+
+        // Verificar DAT entries y búsqueda por hash
+        let dat = vec![DatEntry {
+            console: "snes".into(),
+            dat_source: "No-Intro".into(),
+            game_name: "Chrono Trigger (USA)".into(),
+            rom_name: "Chrono Trigger (USA).sfc".into(),
+            size: 4_194_304,
+            crc32: Some("2d206bf7".into()),
+            md5: Some("a2bc447961e52fd2227baed164f729dc".into()),
+            sha1: Some("de5e7b0e8b3a8b34e2a0c0916d3e7f8a1b2c3d4e".into()),
+        }];
+        let loaded = db
+            .with_conn_mut(|c| replace_dat_entries(c, "snes", &dat))
+            .unwrap();
+        assert_eq!(loaded, 1);
+
+        let dat_match = db
+            .with_conn(|c| find_dat_match(c, "snes", None, None, Some("2D206BF7")))
+            .unwrap();
+        assert_eq!(
+            dat_match,
+            Some(("No-Intro".to_string(), "Chrono Trigger (USA)".to_string()))
+        );
+
+        // Marcar ROM como local y verificar detección de duplicados por hash
+        db.with_conn(|c| {
+            update_rom_hashes_and_verification(
+                c,
+                &saved.id,
+                "2d206bf7",
+                "a2bc447961e52fd2227baed164f729dc",
+                "de5e7b0e8b3a8b34e2a0c0916d3e7f8a1b2c3d4e",
+                true,
+                Some("No-Intro"),
+                Some("Chrono Trigger (USA)"),
+                Some("/tmp/Chrono Trigger (USA).sfc"),
+                Some("Chrono Trigger (USA).sfc"),
+                Some(4_194_304),
+            )
+        })
+        .unwrap();
+
+        let dup = db
+            .with_conn(|c| {
+                find_duplicate_by_hash(
+                    c,
+                    "otro_id",
+                    Some("de5e7b0e8b3a8b34e2a0c0916d3e7f8a1b2c3d4e"),
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
+        assert!(dup.is_some());
+        assert_eq!(dup.unwrap().id, saved.id);
+    }
+
+    #[test]
+    fn deduplica_por_juego_y_ordena_regiones_y_espejos() {
+        let db = Database::in_memory().unwrap();
+        crate::sources::ranking::SourceSpeedTracker::reset_for_tests();
+
+        let make_remote = |source: &str, sid: &str, title: &str, region: &str, url: &str, boxart: Option<&str>| RemoteRom {
+            source: source.into(),
+            source_id: sid.into(),
+            console: "snes".into(),
+            title: title.into(),
+            clean_title: "Super Mario World".into(),
+            file_name: format!("{title}.zip"),
+            file_size: 512_000,
+            region: Some(region.into()),
+            language: Some("En".into()),
+            year: Some(1990),
+            genre: Some("Platform".into()),
+            download_url: Some(url.into()),
+            torrent_path: None,
+            torrent_file_index: None,
+            crc32: None,
+            md5: None,
+            sha1: None,
+            boxart_url: boxart.map(String::from),
+            screenshot_url: None,
+        };
+
+        let r_wow = make_remote(
+            "wowroms",
+            "1",
+            "Super Mario World (Europe)",
+            "Europe",
+            "wowroms://https://wowroms.com/en/roms/super-nintendo/smw/1.html",
+            Some("https://example.com/smw.png"),
+        );
+        let r_vimm = make_remote(
+            "vimm",
+            "2",
+            "Super Mario World (USA)",
+            "USA",
+            "vimm://vault/2",
+            None,
+        );
+        let r_jf = make_remote(
+            "json_feeds",
+            "3",
+            "Super Mario World (USA)",
+            "USA",
+            "https://fightcade.download/snes/smw.zip",
+            None,
+        );
+
+        let e_wow = db.with_conn(|c| upsert_remote_rom(c, &r_wow)).unwrap();
+        let _e_vimm = db.with_conn(|c| upsert_remote_rom(c, &r_vimm)).unwrap();
+        let e_jf = db.with_conn(|c| upsert_remote_rom(c, &r_jf)).unwrap();
+
+        // Consulta deduplicada debe devolver 1 sola ficha con 2 regiones y 3 espejos
+        let list = db.with_conn(|c| queries::get_roms_by_console(c, "snes", 10)).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].sources_count, 3);
+        assert_eq!(list[0].available_regions, vec!["Europe".to_string(), "USA".to_string()]);
+        assert_eq!(list[0].boxart_url.as_deref(), Some("https://example.com/smw.png"));
+
+        // Variantes regionales: Europe primero, USA segundo (con CDN Rápido como fuente más rápida)
+        let variants = db.with_conn(|c| queries::get_game_variants(c, &e_wow.id, false)).unwrap();
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0].region, "Europe");
+        assert_eq!(variants[1].region, "USA");
+        assert_eq!(variants[1].sources_count, 2);
+        assert_eq!(variants[1].fastest_source, "CDN Rápido");
+
+        // Espejos ordenados para la variante USA: primero json_feeds, luego vimm, luego Europe (wowroms)
+        let mirrors = db.with_conn(|c| queries::get_ranked_mirrors_for_rom(c, &e_jf.id, false)).unwrap();
+        assert_eq!(mirrors.len(), 3);
+        assert_eq!(mirrors[0].source, "json_feeds");
+        assert_eq!(mirrors[1].source, "vimm");
+        assert_eq!(mirrors[2].source, "wowroms");
+
+        // Favorito se propaga a todo el grupo
+        let fav = db.with_conn(|c| queries::toggle_favorite(c, &e_wow.id)).unwrap();
+        assert!(fav);
+        let sibling = db.with_conn(|c| queries::get_rom_by_id(c, &e_jf.id)).unwrap().unwrap();
+        assert!(sibling.is_favorite);
+    }
+
+    #[test]
+    fn no_colisiona_juegos_distintos_con_numeral_romano() {
+        let k7 = queries::compute_game_key("Final Fantasy VII");
+        let k8 = queries::compute_game_key("Final Fantasy VIII");
+        assert_ne!(k7, k8);
+    }
+
+    #[test]
+    fn stats_unicos_y_limpieza_de_rutas_huerfanas() {
+        let db = Database::in_memory().unwrap();
+        let make = |src: &str, sid: &str, region: &str| RemoteRom {
+            source: src.into(),
+            source_id: sid.into(),
+            console: "snes".into(),
+            title: format!("Chrono Trigger ({region})"),
+            clean_title: "Chrono Trigger".into(),
+            file_name: format!("Chrono Trigger ({region}).zip"),
+            file_size: 4_000_000,
+            region: Some(region.into()),
+            language: Some("En".into()),
+            year: Some(1995),
+            genre: Some("RPG".into()),
+            download_url: Some(format!("https://example.org/{sid}.zip")),
+            torrent_path: None,
+            torrent_file_index: None,
+            crc32: None,
+            md5: None,
+            sha1: None,
+            boxart_url: None,
+            screenshot_url: None,
+        };
+        let a = db.with_conn(|c| upsert_remote_rom(c, &make("archive_org", "1", "USA"))).unwrap();
+        let _b = db.with_conn(|c| upsert_remote_rom(c, &make("retrostic", "2", "Europe"))).unwrap();
+
+        db.with_conn(|c| queries::toggle_favorite(c, &a.id)).unwrap();
+        let stats = db.with_conn(queries::get_library_stats).unwrap();
+        // 2 filas espejo pero 1 solo juego único y 1 solo favorito único
+        assert_eq!(stats.total_indexed, 1);
+        assert_eq!(stats.favorites_count, 1);
+
+        // Simular archivo local borrado en disco
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE roms SET local_path = '/tmp/romvault_no_existe_12345.sfc', status = 'downloaded' WHERE id = ?1",
+                rusqlite::params![a.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let cleaned = db.with_conn(queries::prune_missing_local_files).unwrap();
+        assert_eq!(cleaned, 1);
+        let after = db.with_conn(|c| queries::get_rom_by_id(c, &a.id)).unwrap().unwrap();
+        assert!(after.local_path.is_none());
+        assert_eq!(after.status, "remote");
+    }
+}

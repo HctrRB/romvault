@@ -1,0 +1,114 @@
+@import "tailwindcss";
+
+@theme {
+	--color-bg-deep: #07080f;
+	--color-bg-main: #0b0c15;
+	--color-bg-elevated: #131524;
+	--color-bg-card: #151728;
+	--color-accent: #00d4ff;
+	--color-accent-soft: #38bdf8;
+	--color-accent-glow: rgba(0, 212, 255, 0.35);
+	--font-sans: "Inter", "Nunito Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+:root {
+	color-scheme: dark;
+	--bp-bg: #0b0c15;
+	--bp-surface: #111322;
+	--bp-card: #151728;
+	--bp-accent: #00d4ff;
+	--bp-cinema-red: #e50914;
+}
+
+html,
+body {
+	margin: 0;
+	padding: 0;
+	width: 100%;
+	height: 100%;
+	overflow-x: hidden;
+	background:
+		radial-gradient(circle at 18% -10%, rgba(0, 212, 255, 0.08) 0%, transparent 40%),
+		radial-gradient(circle at 86% 6%, rgba(99, 102, 241, 0.09) 0%, transparent 42%),
+		#0b0c15;
+	font-family: var(--font-sans);
+	font-size: 16px;
+	color: #f8fafc;
+}
+
+.shelf-scroll {
+	scrollbar-width: none;
+	-ms-overflow-style: none;
+}
+.shelf-scroll::-webkit-scrollbar {
+	display: none;
+}
+
+::-webkit-scrollbar {
+	width: 7px;
+	height: 7px;
+}
+::-webkit-scrollbar-track {
+	background: rgba(7, 8, 15, 0.5);
+}
+::-webkit-scrollbar-thumb {
+	background: rgba(255, 255, 255, 0.16);
+	border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+	background: rgba(0, 212, 255, 0.45);
+}
+
+.bp-card {
+	width: 245px;
+	height: 355px;
+	contain: layout style paint;
+	transition: transform 150ms ease-out;
+}
+@media (min-width: 1600px) {
+	.bp-card {
+		width: 280px;
+		height: 400px;
+	}
+}
+@media (min-width: 2800px) {
+	.bp-card {
+		width: 330px;
+		height: 465px;
+	}
+}
+
+.bp-card:hover,
+.bp-card.bp-focused,
+.bp-card:focus-visible {
+	transform: scale(1.04) translateY(-4px);
+	box-shadow:
+		0 0 0 2px #00d4ff,
+		0 16px 32px -12px rgba(0, 0, 0, 0.8);
+	outline: none;
+	z-index: 25;
+}
+
+.bp-focusable:focus-visible,
+.bp-focusable.bp-focused {
+	outline: none;
+	box-shadow:
+		0 0 0 2px #00d4ff,
+		0 0 20px rgba(0, 212, 255, 0.3);
+}
+
+@keyframes shimmer {
+	0% { background-position: -200% 0; }
+	100% { background-position: 200% 0; }
+}
+
+.skeleton-shimmer {
+	background: linear-gradient(
+		90deg,
+		rgba(21, 23, 40, 0.9) 25%,
+		rgba(40, 46, 78, 0.7) 50%,
+		rgba(21, 23, 40, 0.9) 75%
+	);
+	background-size: 200% 100%;
+	animation: shimmer 1.4s infinite linear;
+}

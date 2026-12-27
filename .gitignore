@@ -1,0 +1,33 @@
+# Dependencias y builds Frontend (Node / SvelteKit / Vite)
+node_modules/
+build/
+.svelte-kit/
+dist/
+.vite/
+
+# Builds Rust / Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Bases de datos, cachés y binarios locales
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.log
+*.part
+*.aria2
+*.tmp_rv
+*.tar.gz
+*.AppImage
+*.deb
+
+# Archivos del sistema operativo y editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~
+.env
+.env.*

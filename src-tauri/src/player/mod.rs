@@ -1,0 +1,1435 @@
+pub mod bios;
+pub mod cores;
+pub mod native_host;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::config::AppConfig;
+use crate::db::queries::get_rom_by_id;
+use crate::db::Database;
+
+/// Lista oficial de los 7 cores WASM verificados (HTTP 200) en `cdn.emulatorjs.org/stable/data/`,
+/// incluyendo variantes `-legacy-wasm.data` requeridas por WebKitGTK 4.1 para operación 100% offline.
+pub const PRECACHE_EJS_FILES: &[&str] = &[
+    "loader.js",
+    "emulator.min.js",
+    "emulator.min.css",
+    "localization/es-ES.json",
+    "compression/extract7z.js",
+    "compression/extractzip.js",
+    "cores/reports/snes9x.json",
+    "cores/reports/mupen64plus_next.json",
+    "cores/reports/mgba.json",
+    "cores/reports/gambatte.json",
+    "cores/reports/desmume.json",
+    "cores/reports/pcsx_rearmed.json",
+    "cores/reports/mednafen_psx_hw.json",
+    "cores/snes9x-wasm.data",
+    "cores/snes9x-legacy-wasm.data",
+    "cores/mupen64plus_next-wasm.data",
+    "cores/mgba-wasm.data",
+    "cores/mgba-legacy-wasm.data",
+    "cores/gambatte-wasm.data",
+    "cores/gambatte-legacy-wasm.data",
+    "cores/desmume-wasm.data",
+    "cores/pcsx_rearmed-wasm.data",
+    "cores/mednafen_psx_hw-wasm.data",
+];
+
+/// Información del motor integrado (WASM o Libretro Nativo GL embebido) para una ROM concreta.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerInfo {
+    pub rom_id: String,
+    pub console: String,
+    pub supported_in_app: bool,
+    /// `"wasm"` (EmulatorJS embebido) | `"native"` (Libretro GL embebido en ROMVault)
+    pub engine_type: String,
+    pub player_url: String,
+    pub core_name: String,
+    pub engine_label: String,
+    pub core_installed: bool,
+    pub is_downloaded: bool,
+    pub needs_bios_warning: Option<String>,
+}
+
+/// Comprueba si existen los archivos BIOS de Nintendo DS necesarios para melonDS.
+pub fn has_full_nds_bios(bios_dir: &Path) -> bool {
+    bios_dir.join("bios7.bin").exists()
+        && bios_dir.join("bios9.bin").exists()
+        && bios_dir.join("firmware.bin").exists()
+}
+
+/// Busca una BIOS retail real de PS1 (excluyendo `openbios.bin`, que cuelga PCSX-ReARMed/Beetle).
+pub fn find_retail_ps1_bios(bios_dir: &Path) -> Option<(PathBuf, String)> {
+    let openbios_bytes = std::fs::read(bios_dir.join("openbios.bin")).ok();
+    for c in ["scph5501.bin", "scph5500.bin", "scph5502.bin", "scph1001.bin"] {
+        let p = bios_dir.join(c);
+        if p.exists() {
+            if let Some(ref ob) = openbios_bytes {
+                if std::fs::read(&p).ok().as_deref() == Some(ob.as_slice()) {
+                    continue;
+                }
+            }
+            return Some((p, c.to_string()));
+        }
+    }
+    None
+}
+
+/// Busca una BIOS real u open-source compatible de la consola en `~/Games/BIOS/`.
+pub fn find_bios_for_console(bios_dir: &Path, console: &str) -> Option<(PathBuf, String)> {
+    if console == "ds" {
+        if has_full_nds_bios(bios_dir) {
+            return Some((bios_dir.join("bios7.bin"), "nds_bios.zip".to_string()));
+        }
+        return None;
+    }
+    if console == "ps1" {
+        return find_retail_ps1_bios(bios_dir);
+    }
+
+    let candidates: &[&str] = match console {
+        "gba" => &["gba_bios.bin"],
+        "gb" => &["gb_bios.bin", "dmg_boot.bin"],
+        "gbc" => &["gbc_bios.bin", "cgb_boot.bin"],
+        _ => &[],
+    };
+    for c in candidates {
+        let p = bios_dir.join(c);
+        if p.exists() {
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("bios.bin")
+                .to_string();
+            return Some((p, name));
+        }
+    }
+    None
+}
+
+/// Devuelve el núcleo EmulatorJS (Libretro WASM) óptimo según la consola, extensión y BIOS disponible.
+pub fn ejs_core_for_console_and_file(
+    console: &str,
+    file_name: &str,
+    has_bios: bool,
+) -> Option<(&'static str, &'static str)> {
+    let low_file = file_name.to_lowercase();
+    match console {
+        "snes" => Some(("snes9x", "Snes9x (Integrado WASM)")),
+        "n64" => Some(("mupen64plus_next", "Mupen64Plus-Next HD (Integrado WASM)")),
+        "gba" => Some(("mgba", "mGBA LCD (Integrado WASM)")),
+        "gb" => Some(("gambatte", "Gambatte GB (Integrado WASM)")),
+        "gbc" => Some(("gambatte", "Gambatte GBC (Integrado WASM)")),
+        "ds" => {
+            if has_bios {
+                Some(("melonds", "melonDS (Integrado WASM)"))
+            } else {
+                // DeSmuME arranca al 100% sin archivos BIOS externos
+                Some(("desmume", "DeSmuME HD 2x (Integrado WASM)"))
+            }
+        }
+        "ps1" => {
+            if low_file.ends_with(".7z") {
+                // Los archivos .7z multipista grandes se ejecutan mejor en el motor nativo embebido
+                None
+            } else {
+                // pcsx_rearmed WASM soporta .chd, .zip, .bin, .cue y .pbp con HLE BIOS integrado sin errores
+                Some(("pcsx_rearmed", "PCSX-ReARMed HD (Integrado WASM)"))
+            }
+        }
+        // Dreamcast, PS2 y 3DS utilizan el motor Libretro GL nativo embebido dentro de ROMVault
+        _ => None,
+    }
+}
+
+/// Wrapper de compatibilidad por consola.
+pub fn ejs_core_for_console(console: &str) -> Option<(&'static str, &'static str)> {
+    ejs_core_for_console_and_file(console, "", false)
+}
+
+/// Mejores settings por defecto estilo EmuDeck para cada núcleo EmulatorJS WASM.
+pub fn default_options_for_core(console: &str, core: &str) -> Value {
+    match core {
+        "snes9x" => json!({
+            "snes9x_aspect": "4:3",
+            "snes9x_overscan": "enabled",
+            "snes9x_gfx_hires": "enabled",
+            "snes9x_audio_interpolation": "gaussian",
+            "snes9x_blargg": "disabled"
+        }),
+        "mupen64plus_next" => json!({
+            "mupen64plus-cpucore": "cached_interpreter",
+            "mupen64plus-rdp-plugin": "gliden64",
+            "mupen64plus-43screensize": "640x480",
+            "mupen64plus-aspect": "4:3",
+            "mupen64plus-BilinearMode": "standard",
+            "mupen64plus-EnableLODEmulation": "True",
+            "mupen64plus-EnableFBEmulation": "True",
+            "mupen64plus-pak1": "memory"
+        }),
+        "pcsx_rearmed" => json!({
+            "pcsx_rearmed_drc": "disabled",
+            "pcsx_rearmed_neon_enhancement_enable": "enabled",
+            "pcsx_rearmed_neon_enhancement_no_main": "disabled",
+            "pcsx_rearmed_dithering": "enabled",
+            "pcsx_rearmed_spu_interpolation": "gaussian",
+            "pcsx_rearmed_pad1type": "analog",
+            "pcsx_rearmed_vibration": "enabled",
+            "pcsx_rearmed_bios": "HLE"
+        }),
+        "mednafen_psx_hw" => json!({
+            "beetle_psx_hw_internal_resolution": "2x(native)",
+            "beetle_psx_hw_pgxp_mode": "memory only",
+            "beetle_psx_hw_pgxp_vertex": "enabled",
+            "beetle_psx_hw_pgxp_texture": "enabled",
+            "beetle_psx_hw_dither_mode": "1x(native)",
+            "beetle_psx_hw_widescreen_hack": "disabled",
+            "beetle_psx_hw_skip_bios": "enabled"
+        }),
+        "mgba" => json!({
+            "mgba_color_correction": "GBA",
+            "mgba_interframe_blending": "smart",
+            "mgba_allow_opposing_directions": "no",
+            "mgba_solar_sensor_level": "0"
+        }),
+        "gambatte" => {
+            if console == "gbc" {
+                json!({
+                    "gambatte_gb_colorization": "GBC",
+                    "gambatte_gbc_color_correction": "GBC only",
+                    "gambatte_mix_frames": "lcd_ghosting_fast"
+                })
+            } else {
+                json!({
+                    "gambatte_gb_colorization": "internal",
+                    "gambatte_mix_frames": "lcd_ghosting_fast"
+                })
+            }
+        }
+        "desmume" => json!({
+            "desmume_internal_resolution": "512x384",
+            "desmume_screens_layout": "left/right",
+            "desmume_pointer_mouse": "enabled",
+            "desmume_frameskip": "0"
+        }),
+        "melonds" => json!({
+            "melonds_screen_layout": "Left/Right",
+            "melonds_touch_mode": "Mouse"
+        }),
+        _ => json!({}),
+    }
+}
+
+pub fn build_player_info_for_rom(
+    port: u16,
+    rom_id: &str,
+    console: &str,
+    file_name: &str,
+    is_downloaded: bool,
+    has_bios: bool,
+) -> PlayerInfo {
+    let bios_dir = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("Games/BIOS");
+
+    if port != 0 {
+        if let Some((core, label)) = ejs_core_for_console_and_file(console, file_name, has_bios) {
+            return PlayerInfo {
+                rom_id: rom_id.to_string(),
+                console: console.to_string(),
+                supported_in_app: true,
+                engine_type: "wasm".to_string(),
+                player_url: format!("http://127.0.0.1:{port}/player/{}", urlencoding::encode(rom_id)),
+                core_name: core.to_string(),
+                engine_label: label.to_string(),
+                core_installed: true,
+                is_downloaded,
+                needs_bios_warning: None,
+            };
+        }
+    }
+
+    if let Some(spec) = cores::native_core_for_console(console, file_name, &bios_dir) {
+        let installed = cores::native_cores_dir().join(spec.file_name).exists();
+        let needs_bios_warning = if console == "ps2" && spec.uses_hle_fallback {
+            Some(
+                "Modo Play! PS2 HLE integrado activo (arranca sin BIOS). Opcional: añade tu dump BIOS PS2 en ~/Games/BIOS/ para activar LRPS2/PCSX2 con máxima compatibilidad."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        return PlayerInfo {
+            rom_id: rom_id.to_string(),
+            console: console.to_string(),
+            supported_in_app: true,
+            engine_type: "native".to_string(),
+            player_url: String::new(),
+            core_name: spec.core_id.to_string(),
+            engine_label: spec.engine_label.to_string(),
+            core_installed: installed,
+            is_downloaded,
+            needs_bios_warning,
+        };
+    }
+
+    PlayerInfo {
+        rom_id: rom_id.to_string(),
+        console: console.to_string(),
+        supported_in_app: false,
+        engine_type: "external".to_string(),
+        player_url: String::new(),
+        core_name: console.to_string(),
+        engine_label: if port == 0 {
+            "Servidor interno no disponible".to_string()
+        } else {
+            "Consola no reconocida".to_string()
+        },
+        core_installed: false,
+        is_downloaded,
+        needs_bios_warning: None,
+    }
+}
+
+pub fn build_player_info(
+    port: u16,
+    rom_id: &str,
+    console: &str,
+    is_downloaded: bool,
+) -> PlayerInfo {
+    build_player_info_for_rom(port, rom_id, console, "", is_downloaded, false)
+}
+
+#[derive(Clone)]
+pub struct PlayerServerState {
+    pub db: Database,
+    pub client: Client,
+    pub ejs_cache_dir: PathBuf,
+    pub ejs_upstream_base: String,
+    pub media_dir: PathBuf,
+    pub states_dir: PathBuf,
+    pub saves_dir: PathBuf,
+    pub bios_dir: PathBuf,
+}
+
+fn normalize_ejs_base(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "https://cdn.emulatorjs.org/stable/data/".to_string()
+    } else if trimmed.ends_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
+/// Inicia el servidor HTTP/1.1 embebido en `127.0.0.1:0` para ejecutar EmulatorJS WASM
+/// y servir ROMs, BIOS, portadas locales cacheadas, SRAM y save states dentro de ROMVault.
+pub async fn start_player_server(db: Database, client: Client, cfg: &AppConfig) -> u16 {
+    let base_data = AppConfig::expand_path(&cfg.paths.dats_dir)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("/tmp/romvault"));
+    let ejs_cache_dir = base_data.join("ejs-cache");
+    let media_dir = AppConfig::expand_path(&cfg.paths.media_dir);
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+    let states_dir = home.join("Games/States/romvault");
+    let saves_dir = home.join("Games/Saves/romvault");
+    let bios_dir = home.join("Games/BIOS");
+
+    let _ = std::fs::create_dir_all(&ejs_cache_dir);
+    let _ = std::fs::create_dir_all(&media_dir);
+    let _ = std::fs::create_dir_all(&states_dir);
+    let _ = std::fs::create_dir_all(&saves_dir);
+    let _ = std::fs::create_dir_all(&bios_dir);
+
+    let listener = match TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("No se pudo iniciar PlayerServer local: {e}");
+            return 0;
+        }
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let state = PlayerServerState {
+        db,
+        client,
+        ejs_cache_dir,
+        ejs_upstream_base: normalize_ejs_base(&cfg.general.emulatorjs_data_url),
+        media_dir,
+        states_dir,
+        saves_dir,
+        bios_dir,
+    };
+
+    tauri::async_runtime::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let st = state.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = handle_connection(stream, st).await;
+            });
+        }
+    });
+
+    port
+}
+
+/// Pre-descarga todos los archivos base de EmulatorJS y los 7 cores WASM al caché offline local.
+pub async fn precache_all_wasm_cores(client: &Client, cfg: &AppConfig) -> Result<String, String> {
+    let base_data = AppConfig::expand_path(&cfg.paths.dats_dir)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("/tmp/romvault"));
+    let ejs_cache_dir = base_data.join("ejs-cache");
+    let upstream_base = normalize_ejs_base(&cfg.general.emulatorjs_data_url);
+    std::fs::create_dir_all(&ejs_cache_dir).map_err(|e| e.to_string())?;
+
+    let mut downloaded = 0usize;
+    let mut cached = 0usize;
+    let mut failed = Vec::new();
+
+    let futs = PRECACHE_EJS_FILES.iter().map(|rel| {
+        let cache_file = ejs_cache_dir.join(rel);
+        let url = format!("{upstream_base}{rel}");
+        let cli = client.clone();
+        async move {
+            if cache_file.exists()
+                && std::fs::metadata(&cache_file)
+                    .map(|m| m.len() > 64)
+                    .unwrap_or(false)
+            {
+                return (*rel, Ok(false));
+            }
+            let resp = match cli.get(&url).timeout(Duration::from_secs(120)).send().await {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => return (*rel, Err(format!("HTTP {}", r.status()))),
+                Err(e) => return (*rel, Err(e.to_string())),
+            };
+            let bytes = match resp.bytes().await {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => return (*rel, Err("respuesta vacía".to_string())),
+                Err(e) => return (*rel, Err(e.to_string())),
+            };
+            if let Some(parent) = cache_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = std::fs::write(&cache_file, &bytes) {
+                return (*rel, Err(e.to_string()));
+            }
+            (*rel, Ok(true))
+        }
+    });
+
+    for (rel, res) in futures_util::future::join_all(futs).await {
+        match res {
+            Ok(true) => downloaded += 1,
+            Ok(false) => cached += 1,
+            Err(e) => failed.push(format!("{rel}: {e}")),
+        }
+    }
+
+    if failed.is_empty() {
+        Ok(format!(
+            "Cores WASM listos offline: {downloaded} descargados, {cached} ya cacheados ({} archivos totales).",
+            PRECACHE_EJS_FILES.len()
+        ))
+    } else {
+        Ok(format!(
+            "Pre-caché parcial: {downloaded} descargados, {cached} ya cacheados, {} fallaron ({}).",
+            failed.len(),
+            failed.join(", ")
+        ))
+    }
+}
+
+fn content_type_for_path(path: &str) -> &'static str {
+    let low = path.to_lowercase();
+    if low.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if low.ends_with(".js") || low.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if low.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if low.ends_with(".wasm") {
+        "application/wasm"
+    } else if low.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if low.ends_with(".png") {
+        "image/png"
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if low.ends_with(".webp") {
+        "image/webp"
+    } else if low.ends_with(".svg") {
+        "image/svg+xml"
+    } else if low.ends_with(".zip") {
+        "application/zip"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+async fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    head_only: bool,
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Connection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    if !head_only && !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await
+}
+
+fn js_safe_string(raw: &str) -> String {
+    serde_json::to_string(raw)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace("</", "<\\/")
+}
+
+fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn render_player_html(
+    rom_id: &str,
+    console: &str,
+    title: &str,
+    core: &str,
+    file_name: &str,
+    bios_name: Option<&str>,
+) -> String {
+    let html_title = html_escape(title);
+    let js_title = js_safe_string(title);
+    let js_file = js_safe_string(file_name);
+    let js_core = js_safe_string(core);
+    let enc_id = urlencoding::encode(rom_id);
+    let enc_file = urlencoding::encode(file_name);
+    let opts_json = serde_json::to_string(&default_options_for_core(console, core))
+        .unwrap_or_else(|_| "{}".to_string())
+        .replace("</", "<\\/");
+
+    let bios_block = if let Some(bname) = bios_name {
+        if console == "ps1" {
+            let ext_files = r#"window.EJS_externalFiles = {
+      '/home/web_user/retroarch/system/scph5500.bin': '/bios/ps1/scph5500.bin',
+      '/home/web_user/retroarch/system/scph5501.bin': '/bios/ps1/scph5501.bin',
+      '/home/web_user/retroarch/system/scph5502.bin': '/bios/ps1/scph5502.bin'
+    };"#;
+            format!("window.EJS_biosUrl = '/bios/ps1/ps1_bios.zip';\n    {ext_files}")
+        } else if console == "ds" {
+            "window.EJS_biosUrl = '/bios/ds/nds_bios.zip';".to_string()
+        } else {
+            let enc_b = urlencoding::encode(bname);
+            format!("window.EJS_biosUrl = '/bios/{console}/{enc_b}';")
+        }
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>{html_title} — ROMVault Player</title>
+  <style>
+    html, body {{
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: #07080f; color: #f8fafc;
+      font-family: Inter, system-ui, sans-serif;
+    }}
+    #game {{ width: 100%; height: 100%; }}
+  </style>
+</head>
+<body>
+  <div id="game"></div>
+  <script>
+    const ROM_ID = {js_rom_id};
+    const reportTelemetry = (kind, message) => {{
+      const payload = {{ rom_id: ROM_ID, core: {js_core}, kind, message: String(message || '') }};
+      try {{
+        fetch('/telemetry', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(payload)
+        }}).catch(() => {{}});
+      }} catch (_) {{}}
+      try {{
+        window.parent && window.parent.postMessage({{ type: 'romvault:telemetry', ...payload }}, '*');
+      }} catch (_) {{}}
+    }};
+
+    window.addEventListener('error', (ev) => {{
+      const msg = String(ev.message || 'Error JS en el motor WASM');
+      if (/permission was denied|notallowederror|screen-wake-lock|feature-policy|wakelock/i.test(msg)) {{
+        reportTelemetry('warn', msg);
+        return;
+      }}
+      reportTelemetry('error', msg);
+    }});
+    window.addEventListener('unhandledrejection', (ev) => {{
+      const msg = String(ev.reason ? (ev.reason.message || ev.reason) : 'Promesa rechazada en el motor');
+      if (/permission was denied|notallowederror|screen-wake-lock|feature-policy|audiocontext|user gesture|wakelock/i.test(msg)) {{
+        reportTelemetry('warn', msg);
+        return;
+      }}
+      reportTelemetry('error', msg);
+    }});
+
+    // Shim seguro de WakeLock para evitar NotAllowedError en WebKitGTK
+    try {{
+      const noopLock = {{
+        released: false,
+        type: 'screen',
+        release: () => Promise.resolve(),
+        addEventListener: () => {{}},
+        removeEventListener: () => {{}}
+      }};
+      if (navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {{
+        const origReq = navigator.wakeLock.request.bind(navigator.wakeLock);
+        navigator.wakeLock.request = (...args) => origReq(...args).catch(() => noopLock);
+      }} else {{
+        Object.defineProperty(navigator, 'wakeLock', {{
+          configurable: true,
+          value: {{ request: () => Promise.resolve(noopLock) }}
+        }});
+      }}
+    }} catch (_) {{}}
+
+    window.EJS_player = '#game';
+    window.EJS_core = {js_core};
+    window.EJS_gameName = {js_title};
+    window.EJS_gameUrl = '/rom/{enc_id}/{enc_file}';
+    window.EJS_pathtodata = '/ejs/';
+    window.EJS_language = 'es-ES';
+    window.EJS_startOnLoaded = true;
+    window.EJS_threads = false;
+    window.EJS_disableDatabases = true;
+    window.EJS_volume = 0.85;
+    window.EJS_color = '#00d4ff';
+    window.EJS_backgroundColor = '#07080f';
+    window.EJS_defaultOptions = {opts_json};
+    window.EJS_Buttons = {{
+      playPause: true, restart: true, mute: true, settings: true,
+      fullscreen: true, saveState: true, loadState: true, screenshot: true,
+      cacheManager: false, saveSavFiles: true, loadSavFiles: true,
+      quickSave: true, quickLoad: true, cheat: true
+    }};
+    {bios_block}
+
+    const persistSram = async () => {{
+      try {{
+        const emu = window.EJS_emulator;
+        if (!emu || !emu.gameManager || !emu.gameManager.getSaveFile) return;
+        const data = emu.gameManager.getSaveFile();
+        if (!data || data.length === 0) return;
+        await fetch('/sram/{enc_id}', {{ method: 'POST', body: data }});
+        reportTelemetry('sram_saved', data.length + ' bytes');
+      }} catch (err) {{
+        console.warn('Error guardando SRAM:', err);
+      }}
+    }};
+
+    const restoreSram = async () => {{
+      try {{
+        const r = await fetch('/sram/{enc_id}');
+        if (!r.ok) return;
+        const buf = new Uint8Array(await r.arrayBuffer());
+        if (buf.length === 0) return;
+        const emu = window.EJS_emulator;
+        if (emu && emu.gameManager && emu.gameManager.getSaveFilePath && emu.gameManager.FS) {{
+          const savePath = emu.gameManager.getSaveFilePath();
+          if (savePath) {{
+            emu.gameManager.FS.writeFile(savePath, buf);
+            if (emu.gameManager.loadSaveFiles) emu.gameManager.loadSaveFiles();
+            reportTelemetry('sram_loaded', buf.length + ' bytes');
+          }}
+        }}
+      }} catch (err) {{
+        console.warn('Error restaurando SRAM:', err);
+      }}
+    }};
+
+    let sramInterval = null;
+    window.EJS_ready = () => {{
+      reportTelemetry('ready', 'Motor listo: ' + {js_core});
+      window.parent && window.parent.postMessage({{ type: 'romvault:player-status', status: 'Iniciando núcleo ' + {js_core} + '…' }}, '*');
+    }};
+    window.EJS_onGameStart = () => {{
+      reportTelemetry('started', 'Juego arrancado: ' + {js_file});
+      window.parent && window.parent.postMessage({{ type: 'romvault:game-started', core: {js_core} }}, '*');
+      const unlockAudio = () => {{
+        try {{
+          const ctx = window.EJS_emulator?.gameManager?.Module?.AL?.currentCtx?.audioCtx;
+          if (ctx && ctx.state !== 'running' && ctx.resume) ctx.resume().catch(() => {{}});
+        }} catch (_) {{}}
+      }};
+      unlockAudio();
+      window.addEventListener('pointerdown', unlockAudio, {{ passive: true }});
+      window.addEventListener('keydown', unlockAudio, {{ passive: true }});
+      setTimeout(restoreSram, 1500);
+      if (sramInterval) clearInterval(sramInterval);
+      sramInterval = setInterval(persistSram, 30000);
+    }};
+    window.addEventListener('beforeunload', () => {{ persistSram(); }});
+
+    // Puente de save states y SRAM persistentes con el contenedor de ROMVault
+    window.addEventListener('message', async (ev) => {{
+      const msg = ev.data || {{}};
+      try {{
+        const emu = window.EJS_emulator;
+        if (!emu || !emu.gameManager) return;
+        if (msg.type === 'romvault:save-state') {{
+          const state = emu.gameManager.getState();
+          await fetch('/state/{enc_id}', {{ method: 'POST', body: state }});
+          ev.source && ev.source.postMessage({{ type: 'romvault:state-saved', ok: true }}, '*');
+        }} else if (msg.type === 'romvault:load-state') {{
+          const r = await fetch('/state/{enc_id}');
+          if (r.ok) {{
+            const buf = new Uint8Array(await r.arrayBuffer());
+            emu.gameManager.loadState(buf);
+            ev.source && ev.source.postMessage({{ type: 'romvault:state-loaded', ok: true }}, '*');
+          }}
+        }} else if (msg.type === 'romvault:save-sram') {{
+          await persistSram();
+          ev.source && ev.source.postMessage({{ type: 'romvault:sram-saved', ok: true }}, '*');
+        }}
+      }} catch (err) {{
+        reportTelemetry('error', 'Error save state/sram: ' + err);
+      }}
+    }});
+
+    reportTelemetry('boot', 'Cargando reproductor para ' + {js_file});
+  </script>
+  <script src="/ejs/loader.js"></script>
+</body>
+</html>"#,
+        js_rom_id = js_safe_string(rom_id),
+    )
+}
+
+async fn handle_connection(mut stream: TcpStream, state: PlayerServerState) -> std::io::Result<()> {
+    let mut header_buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        header_buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if header_buf.len() > 64 * 1024 {
+            return Ok(());
+        }
+    }
+
+    let head_str = String::from_utf8_lossy(&header_buf[..header_end]).to_string();
+    let mut lines = head_str.lines();
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let head_only = method == "HEAD";
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or("/");
+
+    let mut content_length: usize = 0;
+    let mut range_header: Option<String> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_lowercase();
+            if kl == "content-length" {
+                content_length = v.trim().parse().unwrap_or(0);
+            } else if kl == "range" {
+                range_header = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    if method == "OPTIONS" {
+        return write_response(
+            &mut stream,
+            "204 No Content",
+            "text/plain",
+            &[("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")],
+            &[],
+            true,
+        )
+        .await;
+    }
+
+    if path == "/health" {
+        return write_response(
+            &mut stream,
+            "200 OK",
+            "application/json",
+            &[],
+            b"{\"ok\":true}",
+            head_only,
+        )
+        .await;
+    }
+
+    // Telemetría del reproductor embebido para diagnóstico real
+    if path == "/telemetry" && method == "POST" {
+        let mut body = header_buf[header_end..].to_vec();
+        let cap = content_length.min(16 * 1024);
+        while body.len() < cap {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        if body.len() > cap {
+            body.truncate(cap);
+        }
+        let text = String::from_utf8_lossy(&body);
+        if text.contains("\"error\"") {
+            tracing::error!("[PlayerTelemetry] {text}");
+        } else {
+            tracing::info!("[PlayerTelemetry] {text}");
+        }
+        return write_response(&mut stream, "200 OK", "application/json", &[], b"{\"ok\":true}", false).await;
+    }
+
+    // Portadas y capturas cacheadas localmente (/media/{console}/{file}) — sin errores de assetProtocol
+    if let Some(rel) = path.strip_prefix("/media/") {
+        if rel.contains("..") || rel.starts_with('/') {
+            return write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"Prohibido", head_only).await;
+        }
+        let decoded = urlencoding::decode(rel)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| rel.to_string());
+        if decoded.contains("..") {
+            return write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"Prohibido", head_only).await;
+        }
+        let file_path = state.media_dir.join(&decoded);
+        if !file_path.exists() || !file_path.is_file() {
+            return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Imagen no encontrada", head_only).await;
+        }
+        return serve_file_with_range(
+            &mut stream,
+            &file_path,
+            content_type_for_path(&decoded),
+            None,
+            range_header.as_deref(),
+            head_only,
+        )
+        .await;
+    }
+
+    // 1. Página del reproductor integrado (sin COOP/COEP para compatibilidad total con WebKitGTK)
+    if let Some(enc_id) = path.strip_prefix("/player/") {
+        let rom_id = urlencoding::decode(enc_id.split('/').next().unwrap_or(enc_id))
+            .unwrap_or_default()
+            .to_string();
+        let rom_opt = state.db.with_conn(|c| get_rom_by_id(c, &rom_id)).ok().flatten();
+        let Some(rom) = rom_opt else {
+            return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"ROM no encontrada", head_only).await;
+        };
+        let has_bios = if rom.console == "ds" {
+            has_full_nds_bios(&state.bios_dir)
+        } else {
+            find_bios_for_console(&state.bios_dir, &rom.console).is_some()
+        };
+        let Some((core, _)) = ejs_core_for_console_and_file(&rom.console, &rom.file_name, has_bios) else {
+            return write_response(&mut stream, "400 Bad Request", "text/plain", &[], b"Consola no soportada en WASM", head_only).await;
+        };
+        let bios_name = find_bios_for_console(&state.bios_dir, &rom.console).map(|(_, n)| n);
+        // Segunda línea de defensa: detectar si el archivo real en disco es ZIP/7z con extensión distinta
+        let effective_file_name = {
+            let mut fname = rom.file_name.clone();
+            if let Some(ref lp) = rom.local_path {
+                if let Ok(mut f) = std::fs::File::open(lp) {
+                    use std::io::Read;
+                    let mut magic = [0u8; 6];
+                    if let Ok(n) = f.read(&mut magic) {
+                        let low = fname.to_lowercase();
+                        if n >= 4 && magic[..4] == [b'P', b'K', 0x03, 0x04] && !low.ends_with(".zip") {
+                            fname.push_str(".zip");
+                        } else if n >= 6 && magic[..6] == [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C] && !low.ends_with(".7z") {
+                            fname.push_str(".7z");
+                        }
+                    }
+                }
+            }
+            fname
+        };
+        let html = render_player_html(
+            &rom.id,
+            &rom.console,
+            &rom.clean_title,
+            core,
+            &effective_file_name,
+            bios_name.as_deref(),
+        );
+        return write_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            &[("Cache-Control", "no-store")],
+            html.as_bytes(),
+            head_only,
+        )
+        .await;
+    }
+
+    // 2. Streaming local de la ROM con soporte real de HEAD y HTTP Range (/rom/{id} o /rom/{id}/{file})
+    if let Some(rest) = path.strip_prefix("/rom/") {
+        let enc_id = rest.split('/').next().unwrap_or(rest);
+        let rom_id = urlencoding::decode(enc_id).unwrap_or_default().to_string();
+        let rom_opt = state.db.with_conn(|c| get_rom_by_id(c, &rom_id)).ok().flatten();
+        let Some(rom) = rom_opt else {
+            return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"ROM no encontrada", head_only).await;
+        };
+        let Some(lp) = rom.local_path else {
+            return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"ROM no descargada", head_only).await;
+        };
+        let file_path = Path::new(&lp);
+        if !file_path.exists() {
+            return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Archivo local no existe", head_only).await;
+        }
+        return serve_file_with_range(
+            &mut stream,
+            file_path,
+            content_type_for_path(&rom.file_name),
+            Some(&rom.file_name),
+            range_header.as_deref(),
+            head_only,
+        )
+        .await;
+    }
+
+    // 3. BIOS local / packs ZIP en memoria (/bios/{console} o /bios/{console}/{bios_name})
+    if let Some(rest) = path.strip_prefix("/bios/") {
+        let mut segs = rest.split('/');
+        let seg = segs.next().unwrap_or(rest);
+        let req_file = segs.next().unwrap_or("");
+        let console = match seg {
+            "psx" | "ps1" => "ps1",
+            "nds" | "ds" => "ds",
+            other => other,
+        };
+
+        if console == "ps1" {
+            if req_file == "ps1_bios.zip" {
+                if let Some(zip_bytes) = bios::build_ps1_bios_zip(&state.bios_dir) {
+                    return write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/zip",
+                        &[("Cache-Control", "no-store")],
+                        &zip_bytes,
+                        head_only,
+                    )
+                    .await;
+                }
+                return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Sin BIOS PS1", head_only).await;
+            }
+            if !req_file.is_empty() {
+                if let Some(data) = bios::resolve_ps1_bios_file(&state.bios_dir, req_file) {
+                    return write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/octet-stream",
+                        &[("Cache-Control", "no-store")],
+                        &data,
+                        head_only,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        if console == "ds" && req_file == "nds_bios.zip" {
+            if let Some(zip_bytes) = bios::build_nds_bios_zip(&state.bios_dir) {
+                return write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/zip",
+                    &[("Cache-Control", "no-store")],
+                    &zip_bytes,
+                    head_only,
+                )
+                .await;
+            }
+            return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Sin BIOS NDS completa", head_only).await;
+        }
+
+        if let Some((bp, bname)) = find_bios_for_console(&state.bios_dir, console) {
+            return serve_file_with_range(
+                &mut stream,
+                &bp,
+                "application/octet-stream",
+                Some(&bname),
+                range_header.as_deref(),
+                head_only,
+            )
+            .await;
+        }
+        return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Sin BIOS", head_only).await;
+    }
+
+    // 4. Save states persistentes (GET / HEAD / POST)
+    if let Some(enc_id) = path.strip_prefix("/state/") {
+        let rom_id = urlencoding::decode(enc_id).unwrap_or_default().to_string();
+        let safe_id: String = rom_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let state_path = state.states_dir.join(format!("{safe_id}.state"));
+        return handle_binary_store(&mut stream, method, head_only, &state_path, &header_buf[header_end..], content_length, 64 * 1024 * 1024).await;
+    }
+
+    // 5. Partidas guardadas SRAM persistentes (/sram/{id})
+    if let Some(enc_id) = path.strip_prefix("/sram/") {
+        let rom_id = urlencoding::decode(enc_id).unwrap_or_default().to_string();
+        let safe_id: String = rom_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let sram_path = state.saves_dir.join(format!("{safe_id}.srm"));
+        return handle_binary_store(&mut stream, method, head_only, &sram_path, &header_buf[header_end..], content_length, 16 * 1024 * 1024).await;
+    }
+
+    // 6. Proxy + caché offline de EmulatorJS (WASM cores, UI y loader.js)
+    if let Some(rel) = path.strip_prefix("/ejs/") {
+        if rel.contains("..") {
+            return write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"Prohibido", head_only).await;
+        }
+        let cache_file = state.ejs_cache_dir.join(rel);
+        let ctype = content_type_for_path(rel);
+        if cache_file.exists() {
+            return serve_file_with_range_and_cc(
+                &mut stream,
+                &cache_file,
+                ctype,
+                None,
+                range_header.as_deref(),
+                head_only,
+                Some("public, max-age=31536000"),
+            )
+            .await;
+        }
+        let upstream = format!("{}{rel}", state.ejs_upstream_base);
+        // Los cores WASM pesan varios MB: usar timeout largo dedicado
+        if let Ok(resp) = state
+            .client
+            .get(&upstream)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    if let Some(parent) = cache_file.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&cache_file, &bytes);
+                    return write_response(
+                        &mut stream,
+                        "200 OK",
+                        ctype,
+                        &[("Cache-Control", "public, max-age=31536000")],
+                        &bytes,
+                        head_only,
+                    )
+                    .await;
+                }
+            }
+        }
+        return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Recurso EmulatorJS no encontrado", head_only).await;
+    }
+
+    write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Ruta no encontrada", head_only).await
+}
+
+async fn handle_binary_store(
+    stream: &mut TcpStream,
+    method: &str,
+    head_only: bool,
+    target_path: &Path,
+    initial_body: &[u8],
+    content_length: usize,
+    max_bytes: usize,
+) -> std::io::Result<()> {
+    if method == "POST" {
+        if content_length > max_bytes {
+            return write_response(
+                stream,
+                "413 Payload Too Large",
+                "text/plain",
+                &[],
+                b"Archivo demasiado grande",
+                false,
+            )
+            .await;
+        }
+        let mut body = initial_body.to_vec();
+        let mut tmp = [0u8; 8192];
+        while body.len() < content_length {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+            if body.len() > max_bytes {
+                return write_response(
+                    stream,
+                    "413 Payload Too Large",
+                    "text/plain",
+                    &[],
+                    b"Archivo demasiado grande",
+                    false,
+                )
+                .await;
+            }
+        }
+        if content_length > 0 && body.len() > content_length {
+            body.truncate(content_length);
+        }
+        let _ = std::fs::write(target_path, &body);
+        write_response(stream, "200 OK", "application/json", &[], b"{\"saved\":true}", false).await
+    } else if target_path.exists() {
+        serve_file_with_range(stream, target_path, "application/octet-stream", None, None, head_only).await
+    } else {
+        write_response(stream, "404 Not Found", "text/plain", &[], b"No encontrado", head_only).await
+    }
+}
+
+async fn serve_file_with_range(
+    stream: &mut TcpStream,
+    file_path: &Path,
+    ctype: &str,
+    download_name: Option<&str>,
+    range_header: Option<&str>,
+    head_only: bool,
+) -> std::io::Result<()> {
+    serve_file_with_range_and_cc(stream, file_path, ctype, download_name, range_header, head_only, None).await
+}
+
+async fn serve_file_with_range_and_cc(
+    stream: &mut TcpStream,
+    file_path: &Path,
+    ctype: &str,
+    download_name: Option<&str>,
+    range_header: Option<&str>,
+    head_only: bool,
+    cache_control: Option<&str>,
+) -> std::io::Result<()> {
+    let mut file = tokio::fs::File::open(file_path).await?;
+    let total = file.metadata().await?.len();
+
+    let (start, end, is_partial) = if let Some(rh) = range_header.and_then(|s| s.strip_prefix("bytes=")) {
+        let mut sp = rh.split('-');
+        let s: u64 = sp.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let e: u64 = sp
+            .next()
+            .and_then(|v| if v.is_empty() { None } else { v.parse().ok() })
+            .unwrap_or_else(|| total.saturating_sub(1))
+            .min(total.saturating_sub(1));
+        (s, e, true)
+    } else {
+        (0, total.saturating_sub(1), false)
+    };
+
+    let len = if total == 0 { 0 } else { end.saturating_sub(start) + 1 };
+    let mut head = format!(
+        "HTTP/1.1 {}\r\n\
+         Content-Type: {ctype}\r\n\
+         Content-Length: {len}\r\n\
+         Accept-Ranges: bytes\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Connection: close\r\n",
+        if is_partial { "206 Partial Content" } else { "200 OK" }
+    );
+    if let Some(cc) = cache_control {
+        head.push_str(&format!("Cache-Control: {cc}\r\n"));
+    }
+    if is_partial {
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+    }
+    if let Some(name) = download_name {
+        let safe = name.replace('"', "_");
+        head.push_str(&format!("Content-Disposition: inline; filename=\"{safe}\"\r\n"));
+    }
+    head.push_str("\r\n");
+
+    stream.write_all(head.as_bytes()).await?;
+    if head_only {
+        return stream.flush().await;
+    }
+
+    file.seek(std::io::SeekFrom::Start(start)).await?;
+    let mut remaining = len;
+    let mut buf = vec![0u8; 64 * 1024];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = file.read(&mut buf[..to_read]).await?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&buf[..n]).await?;
+        remaining -= n as u64;
+    }
+    stream.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::queries::upsert_local_rom;
+    use crate::models::RomEntry;
+
+    #[test]
+    fn mapea_consolas_y_extensiones_a_cores_wasm_reales() {
+        assert_eq!(ejs_core_for_console_and_file("snes", "smw.sfc", false).map(|x| x.0), Some("snes9x"));
+        assert_eq!(ejs_core_for_console_and_file("n64", "sm64.z64", false).map(|x| x.0), Some("mupen64plus_next"));
+        assert_eq!(ejs_core_for_console_and_file("gba", "metroid.gba", false).map(|x| x.0), Some("mgba"));
+        assert_eq!(ejs_core_for_console_and_file("gb", "tetris.gb", false).map(|x| x.0), Some("gambatte"));
+        assert_eq!(ejs_core_for_console_and_file("ds", "mario.nds", false).map(|x| x.0), Some("desmume"));
+        assert_eq!(ejs_core_for_console_and_file("ds", "mario.nds", true).map(|x| x.0), Some("melonds"));
+        assert_eq!(ejs_core_for_console_and_file("ps1", "bof4.chd", false).map(|x| x.0), Some("pcsx_rearmed"));
+        assert_eq!(ejs_core_for_console_and_file("ps1", "tekken3.zip", false).map(|x| x.0), Some("pcsx_rearmed"));
+        assert!(ejs_core_for_console_and_file("ps1", "pepsiman.7z", false).is_none());
+        assert!(ejs_core_for_console_and_file("dreamcast", "sonic.chd", false).is_none());
+        assert!(ejs_core_for_console_and_file("ps2", "gow.iso", false).is_none());
+        assert!(ejs_core_for_console_and_file("3ds", "oot.3ds", false).is_none());
+
+        // Todas las 10 consolas deben figurar como supported_in_app: true
+        for (c, fname, expected_engine) in [
+            ("snes", "smw.sfc", "wasm"),
+            ("n64", "mk64.z64", "wasm"),
+            ("gba", "aladdin.gba", "wasm"),
+            ("gb", "catrap.gb", "wasm"),
+            ("gbc", "1942.gbc", "wasm"),
+            ("ds", "uno.nds", "wasm"),
+            ("ps1", "bof4.chd", "wasm"),
+            ("ps1", "pepsi.7z", "native"),
+            ("dreamcast", "sonic.gdi", "native"),
+            ("ps2", "cvs2.iso", "native"),
+            ("3ds", "zelda.3ds", "native"),
+        ] {
+            let info = build_player_info_for_rom(12345, "r1", c, fname, true, false);
+            assert!(info.supported_in_app, "Consola {c} ({fname}) debe estar integrada");
+            assert_eq!(info.engine_type, expected_engine, "Engine incorrecto para {c} ({fname})");
+        }
+    }
+
+    #[test]
+    fn renderiza_html_con_extension_real_sin_indexeddb_y_con_settings() {
+        let html = render_player_html("rom_123", "ps1", "Breath of Fire IV", "mednafen_psx_hw", "bof4.chd", Some("scph5501.bin"));
+        assert!(html.contains("window.EJS_core = \"mednafen_psx_hw\""));
+        assert!(html.contains("window.EJS_gameUrl = '/rom/rom_123/bof4.chd'"));
+        assert!(html.contains("window.EJS_biosUrl = '/bios/ps1/ps1_bios.zip'"));
+        assert!(html.contains("'/home/web_user/retroarch/system/scph5501.bin': '/bios/ps1/scph5501.bin'"));
+        assert!(html.contains("window.EJS_disableDatabases = true"));
+        assert!(html.contains("window.EJS_threads = false"));
+        assert!(html.contains("beetle_psx_hw_pgxp_mode"));
+        assert!(html.contains("/sram/rom_123"));
+        assert!(html.contains("/telemetry"));
+        assert!(html.contains("navigator.wakeLock"));
+    }
+
+    #[test]
+    fn escapa_apostrofes_y_caracteres_especiales_en_js() {
+        let html = render_player_html(
+            "rom_yi",
+            "snes",
+            "Yoshi's Island: </script>\"Link's\"",
+            "snes9x",
+            "Yoshi's Island (USA).sfc",
+            None,
+        );
+        assert!(html.contains(r#"window.EJS_gameName = "Yoshi's Island: <\/script>\"Link's\"";"#));
+        assert!(!html.contains("</script>\"Link"));
+    }
+
+    #[tokio::test]
+    async fn servidor_respeta_head_range_media_sram_y_sin_coep() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("srv.db")).unwrap();
+        let rom_path = dir.path().join("game.sfc");
+        let payload = b"0123456789ABCDEF0123456789abcdef";
+        std::fs::write(&rom_path, payload).unwrap();
+
+        let media_dir = dir.path().join("media");
+        std::fs::create_dir_all(media_dir.join("snes")).unwrap();
+        std::fs::write(media_dir.join("snes/box.png"), b"\x89PNGfakepng").unwrap();
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let entry = RomEntry {
+            id: "rom_test1".into(),
+            title: "Test".into(),
+            clean_title: "Test".into(),
+            console: "snes".into(),
+            region: None,
+            language: None,
+            year: None,
+            genre: None,
+            developer: None,
+            description: None,
+            source: "local".into(),
+            source_id: None,
+            file_name: "game.sfc".into(),
+            file_size: payload.len() as i64,
+            download_url: None,
+            torrent_path: None,
+            torrent_file_index: None,
+            local_path: Some(rom_path.to_string_lossy().to_string()),
+            crc32: None,
+            md5: None,
+            sha1: None,
+            dat_verified: false,
+            dat_name: None,
+            dat_official_name: None,
+            boxart_url: None,
+            boxart_local: None,
+            screenshot_url: None,
+            screenshot_local: None,
+            is_favorite: false,
+            play_count: 0,
+            last_played_at: None,
+            status: "downloaded".into(),
+            created_at: now.clone(),
+            updated_at: now,
+            game_key: "test".into(),
+            available_regions: vec![],
+            sources_count: 1,
+        };
+        db.with_conn(|c| upsert_local_rom(c, &entry)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = PlayerServerState {
+            db,
+            client: Client::new(),
+            ejs_cache_dir: dir.path().join("ejs"),
+            ejs_upstream_base: "https://cdn.emulatorjs.org/stable/data/".into(),
+            media_dir,
+            states_dir: dir.path().join("states"),
+            saves_dir: dir.path().join("saves"),
+            bios_dir: dir.path().join("bios"),
+        };
+        std::fs::create_dir_all(&state.saves_dir).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let st = state.clone();
+                tokio::spawn(async move { let _ = handle_connection(stream, st).await; });
+            }
+        });
+
+        // 1. HEAD /rom/rom_test1/game.sfc => 0 bytes de cuerpo y Content-Length exacto
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"HEAD /rom/rom_test1/game.sfc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let txt = String::from_utf8_lossy(&raw);
+        assert!(txt.starts_with("HTTP/1.1 200 OK"));
+        assert!(txt.contains("Content-Length: 32"));
+        let (_, body) = txt.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body.len(), 0, "HEAD nunca debe devolver cuerpo");
+
+        // 2. GET con Range => 206 Partial Content con 16 bytes
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /rom/rom_test1/game.sfc HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-15\r\n\r\n").await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let txt = String::from_utf8_lossy(&raw);
+        assert!(txt.starts_with("HTTP/1.1 206 Partial Content"));
+        let (_, body) = txt.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body, "0123456789ABCDEF");
+
+        // 3. GET /player/rom_test1 => SIN COEP
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /player/rom_test1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let txt = String::from_utf8_lossy(&raw);
+        assert!(txt.starts_with("HTTP/1.1 200 OK"));
+        assert!(!txt.contains("Cross-Origin-Embedder-Policy"));
+
+        // 4. GET /media/snes/box.png => 200 OK y path traversal bloqueado
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /media/snes/box.png HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        assert!(raw.starts_with(b"HTTP/1.1 200 OK"));
+
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /media/../secret.txt HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        assert!(raw.starts_with(b"HTTP/1.1 403 Forbidden"));
+
+        // 5. POST y GET /sram/rom_test1
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"POST /sram/rom_test1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\nSAVE").await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        assert!(raw.starts_with(b"HTTP/1.1 200 OK"));
+
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /sram/rom_test1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        assert!(raw.ends_with(b"SAVE"));
+
+        // 6. GET /bios/ps1/ps1_bios.zip => pack ZIP válido desde openbios.bin
+        let bios_dir = dir.path().join("bios");
+        std::fs::create_dir_all(&bios_dir).unwrap();
+        std::fs::write(bios_dir.join("openbios.bin"), vec![0x5Au8; 128]).unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /bios/ps1/ps1_bios.zip HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        assert!(raw.starts_with(b"HTTP/1.1 200 OK"));
+        let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let zip_body = &raw[header_end..];
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_body)).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(names.contains(&"scph5501.bin".to_string()));
+        assert!(names.contains(&"openbios.bin".to_string()));
+        // openbios.bin no debe devolverse como BIOS retail PS1 para PCSX-ReARMed/Beetle
+        assert!(find_bios_for_console(&bios_dir, "ps1").is_none());
+        // Una BIOS retail distinta de openbios sí se detecta
+        std::fs::write(bios_dir.join("scph5501.bin"), vec![0x99u8; 128]).unwrap();
+        assert_eq!(
+            find_bios_for_console(&bios_dir, "ps1").map(|(_, n)| n),
+            Some("scph5501.bin".to_string())
+        );
+    }
+}
