@@ -10,16 +10,18 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use libloading::{Library, Symbol};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::config::{AppConfig, EmulationConfig};
 use crate::player::cores::{prepare_bios_layout_for_core, prepare_rom_for_native_core};
@@ -112,9 +114,45 @@ const RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE: u32 = 47;
 const RETRO_ENVIRONMENT_GET_INPUT_BITMASKS: u32 = 51;
 const RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION: u32 = 52;
 const RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: u32 = 56;
+const RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION: u32 = 57;
+const RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE_EXT: u32 = 58;
 const RETRO_ENVIRONMENT_SET_VARIABLE: u32 = 66;
 
 const RETRO_LANGUAGE_SPANISH: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RetroDiskControlCallback {
+    set_eject_state: Option<unsafe extern "C" fn(bool) -> bool>,
+    get_eject_state: Option<unsafe extern "C" fn() -> bool>,
+    get_image_index: Option<unsafe extern "C" fn() -> c_uint>,
+    set_image_index: Option<unsafe extern "C" fn(c_uint) -> bool>,
+    get_num_images: Option<unsafe extern "C" fn() -> c_uint>,
+    replace_image_index: Option<unsafe extern "C" fn(c_uint, *const RetroGameInfo) -> bool>,
+    add_image_index: Option<unsafe extern "C" fn() -> bool>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RetroDiskControlExtCallback {
+    set_eject_state: Option<unsafe extern "C" fn(bool) -> bool>,
+    get_eject_state: Option<unsafe extern "C" fn() -> bool>,
+    get_image_index: Option<unsafe extern "C" fn() -> c_uint>,
+    set_image_index: Option<unsafe extern "C" fn(c_uint) -> bool>,
+    get_num_images: Option<unsafe extern "C" fn() -> c_uint>,
+    replace_image_index: Option<unsafe extern "C" fn(c_uint, *const RetroGameInfo) -> bool>,
+    add_image_index: Option<unsafe extern "C" fn() -> bool>,
+    set_initial_image: Option<unsafe extern "C" fn(c_uint, *const c_char) -> bool>,
+    get_image_path: Option<unsafe extern "C" fn(c_uint, *mut c_char, usize) -> bool>,
+    get_image_label: Option<unsafe extern "C" fn(c_uint, *mut c_char, usize) -> bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskCommand {
+    Next,
+    Prev,
+    Set(u32),
+}
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -232,6 +270,7 @@ const SDL_INIT_GAMECONTROLLER: u32 = 0x2000;
 const SDL_WINDOWPOS_CENTERED: c_int = 0x2fff_0000;
 const SDL_WINDOW_OPENGL: u32 = 0x2;
 const SDL_WINDOW_SHOWN: u32 = 0x4;
+const SDL_WINDOW_HIDDEN: u32 = 0x8;
 const SDL_WINDOW_RESIZABLE: u32 = 0x20;
 const SDL_WINDOW_FULLSCREEN_DESKTOP: u32 = 0x1001;
 
@@ -668,6 +707,10 @@ struct InputState {
     mouse_y: i32,
     mouse_down: bool,
     viewport: (i32, i32, i32, i32), // x0, y0, x1, y1 in window coords
+    remote_ptr_active: bool,
+    remote_ptr_x: i16,
+    remote_ptr_y: i16,
+    remote_ptr_down: bool,
     joypad_mask: u16,
     analog_lx: i16,
     analog_ly: i16,
@@ -685,6 +728,10 @@ impl Default for InputState {
             mouse_y: 0,
             mouse_down: false,
             viewport: (0, 0, 1280, 720),
+            remote_ptr_active: false,
+            remote_ptr_x: 0,
+            remote_ptr_y: 0,
+            remote_ptr_down: false,
             joypad_mask: 0,
             analog_lx: 0,
             analog_ly: 0,
@@ -696,6 +743,103 @@ impl Default for InputState {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct RemoteInputState {
+    joypad_mask: u16,
+    analog_lx: i16,
+    analog_ly: i16,
+    analog_rx: i16,
+    analog_ry: i16,
+    trigger_l2: i16,
+    trigger_r2: i16,
+    ptr_x: i16,
+    ptr_y: i16,
+    ptr_down: bool,
+    has_ptr: bool,
+}
+
+/// Frame RGBA enviado desde el motor Libretro GL oculto hacia el `<canvas>` de ROMVault.
+#[derive(Debug, Clone, Default)]
+pub struct NativeFramePacket {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub aspect_x1000: u32,
+    /// bit 0 = flip_y (origen OpenGL bottom-left)
+    pub flags: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Hub compartido entre el proceso hijo `--internal-player` y el `PlayerServer` HTTP (`/native/stream`).
+pub struct NativeFrameHub {
+    tx: watch::Sender<Arc<NativeFramePacket>>,
+}
+
+impl NativeFrameHub {
+    fn new() -> Self {
+        let (tx, _) = watch::channel(Arc::new(NativeFramePacket::default()));
+        Self { tx }
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Arc<NativeFramePacket>> {
+        self.tx.subscribe()
+    }
+
+    pub fn reset(&self) {
+        let _ = self.tx.send(Arc::new(NativeFramePacket::default()));
+    }
+
+    /// Abre un socket local temporal en `127.0.0.1:0` para recibir frames RGBA del proceso hijo.
+    pub fn start_ingest_listener(self: &Arc<Self>) -> Result<u16> {
+        let listener = StdTcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let hub = Arc::clone(self);
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_nodelay(true);
+            let mut hdr = [0u8; 16];
+            let mut seq = 0u64;
+            loop {
+                if stream.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let width = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let height = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                let aspect_x1000 = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                let flags = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+                let byte_len = (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(4);
+                if byte_len == 0 || byte_len > 16 * 1024 * 1024 {
+                    break;
+                }
+                let mut rgba = vec![0u8; byte_len];
+                if stream.read_exact(&mut rgba).is_err() {
+                    break;
+                }
+                seq += 1;
+                let _ = hub.tx.send(Arc::new(NativeFramePacket {
+                    seq,
+                    width,
+                    height,
+                    aspect_x1000,
+                    flags,
+                    rgba,
+                }));
+            }
+        });
+        Ok(port)
+    }
+}
+
+static NATIVE_FRAME_HUB: OnceLock<Arc<NativeFrameHub>> = OnceLock::new();
+
+pub fn native_frame_hub() -> Arc<NativeFrameHub> {
+    Arc::clone(NATIVE_FRAME_HUB.get_or_init(|| Arc::new(NativeFrameHub::new())))
+}
+
 struct RunnerGlobals {
     system_dir: CString,
     save_dir: CString,
@@ -705,6 +849,8 @@ struct RunnerGlobals {
     pixel_format: u32,
     hw_render: RetroHwRenderCallback,
     hw_enabled: bool,
+    embedded: bool,
+    frame_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     av_info: RetroSystemAvInfo,
     shutdown_requested: bool,
     sdl: *const SdlApi,
@@ -712,13 +858,18 @@ struct RunnerGlobals {
     window: *mut c_void,
     audio_dev: u32,
     audio_sample_rate: u32,
+    audio_volume: Arc<AtomicU8>,
+    audio_scratch: Vec<i16>,
+    force_widescreen: bool,
     hw_fb: Option<Framebuffer>,
     sw_fb: Option<Framebuffer>,
+    stream_fb: Option<Framebuffer>,
     input: InputState,
     video_frames: u64,
     audio_frames: u64,
     last_frame_w: u32,
     last_frame_h: u32,
+    disk_control: Option<RetroDiskControlCallback>,
 }
 
 static mut GLOBAL: *mut RunnerGlobals = ptr::null_mut();
@@ -843,12 +994,42 @@ unsafe extern "C" fn cb_environment(cmd: c_uint, data: *mut c_void) -> bool {
         }
         RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS
         | RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK
-        | RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE
         | RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME
         | RETRO_ENVIRONMENT_SET_CONTROLLER_INFO
         | RETRO_ENVIRONMENT_SET_MEMORY_MAPS
         | RETRO_ENVIRONMENT_SET_FRAME_TIME_CALLBACK
         | RETRO_ENVIRONMENT_SET_AUDIO_CALLBACK => true,
+        RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION => {
+            if !data.is_null() {
+                *(data as *mut c_uint) = 1;
+            }
+            true
+        }
+        RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE => {
+            if data.is_null() {
+                g.disk_control = None;
+            } else {
+                g.disk_control = Some(*(data as *const RetroDiskControlCallback));
+            }
+            true
+        }
+        RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE_EXT => {
+            if data.is_null() {
+                g.disk_control = None;
+            } else {
+                let ext = *(data as *const RetroDiskControlExtCallback);
+                g.disk_control = Some(RetroDiskControlCallback {
+                    set_eject_state: ext.set_eject_state,
+                    get_eject_state: ext.get_eject_state,
+                    get_image_index: ext.get_image_index,
+                    set_image_index: ext.set_image_index,
+                    get_num_images: ext.get_num_images,
+                    replace_image_index: ext.replace_image_index,
+                    add_image_index: ext.add_image_index,
+                });
+            }
+            true
+        }
         RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE => {
             if !data.is_null() {
                 let iface = &mut *(data as *mut RetroRumbleInterface);
@@ -1011,7 +1192,9 @@ unsafe extern "C" fn cb_video_refresh(
     let win_w = win_w.max(1);
     let win_h = win_h.max(1);
 
-    let aspect = if g.av_info.geometry.aspect_ratio > 0.1 {
+    let aspect = if g.force_widescreen {
+        16.0 / 9.0
+    } else if g.av_info.geometry.aspect_ratio > 0.1 {
         g.av_info.geometry.aspect_ratio as f64
     } else {
         (width as f64) / (height as f64).max(1.0)
@@ -1027,6 +1210,134 @@ unsafe extern "C" fn cb_video_refresh(
     let dx1 = dx0 + dst_w;
     let dy1 = dy0 + dst_h;
     g.input.viewport = (dx0, dy0, dx1, dy1);
+
+    // Modo embebido en la misma ventana de ROMVault (0 ventanas externas):
+    // lee el FBO renderizado y envía el frame RGBA al stream interno `/native/stream`
+    if g.embedded {
+        let (read_fbo, src_w, src_h, flip_y) = if data == RETRO_HW_FRAME_BUFFER_VALID {
+            if let Some(ref mut fb) = g.hw_fb {
+                let sw = width.min(fb.width);
+                let sh = height.min(fb.height);
+                let fbo_id = fb.fbo;
+                (fbo_id, sw, sh, g.hw_render.bottom_left_origin)
+            } else {
+                return;
+            }
+        } else {
+            if g.sw_fb.is_none() {
+                if let Ok(fb) = Framebuffer::create(gl, width.max(640), height.max(480), false) {
+                    g.sw_fb = Some(fb);
+                }
+            }
+            if let Some(ref mut fb) = g.sw_fb {
+                fb.ensure_size(gl, width, height);
+                let (bpp, fmt, ty) = match g.pixel_format {
+                    RETRO_PIXEL_FORMAT_XRGB8888 => (4usize, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV),
+                    RETRO_PIXEL_FORMAT_RGB565 => (2usize, GL_RGB, GL_UNSIGNED_SHORT_5_6_5),
+                    _ => (2usize, GL_BGRA, GL_UNSIGNED_SHORT_1_5_5_5_REV),
+                };
+                let row_pixels = if pitch >= (width as usize) * bpp {
+                    (pitch / bpp) as c_int
+                } else {
+                    width as c_int
+                };
+                (gl.bind_texture)(GL_TEXTURE_2D, fb.tex);
+                (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, if bpp == 4 { 4 } else { 2 });
+                (gl.pixel_store_i)(GL_UNPACK_ROW_LENGTH, row_pixels);
+                (gl.tex_sub_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    width as c_int,
+                    height as c_int,
+                    fmt,
+                    ty,
+                    data,
+                );
+                (gl.pixel_store_i)(GL_UNPACK_ROW_LENGTH, 0);
+                (fb.fbo, width, height, false)
+            } else {
+                return;
+            }
+        };
+
+        if let Some(ref tx) = g.frame_tx {
+            // Acotar captura a 1280x960 max para mantener 60 FPS fluidos en perfiles 2x/3x
+            let max_w: u32 = 1280;
+            let max_h: u32 = 960;
+            let (out_w, out_h, final_fbo) = if src_w > max_w || src_h > max_h {
+                let scale = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
+                let ow = ((src_w as f64 * scale).round() as u32).max(64);
+                let oh = ((src_h as f64 * scale).round() as u32).max(64);
+                if g.stream_fb.is_none() {
+                    if let Ok(sfb) = Framebuffer::create(gl, max_w, max_h, false) {
+                        g.stream_fb = Some(sfb);
+                    }
+                }
+                if let Some(ref mut sfb) = g.stream_fb {
+                    sfb.ensure_size(gl, ow, oh);
+                    (gl.disable)(GL_SCISSOR_TEST);
+                    (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, read_fbo);
+                    (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, sfb.fbo);
+                    (gl.blit_framebuffer)(
+                        0,
+                        0,
+                        src_w as c_int,
+                        src_h as c_int,
+                        0,
+                        0,
+                        ow as c_int,
+                        oh as c_int,
+                        GL_COLOR_BUFFER_BIT,
+                        GL_LINEAR,
+                    );
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    (ow, oh, sfb.fbo)
+                } else {
+                    (src_w, src_h, read_fbo)
+                }
+            } else {
+                (src_w, src_h, read_fbo)
+            };
+
+            let byte_len = (out_w as usize) * (out_h as usize) * 4;
+            let mut pkt = vec![0u8; 16 + byte_len];
+            let aspect_x1000 = (aspect * 1000.0).round().clamp(500.0, 4000.0) as u32;
+            let flags: u32 = if flip_y { 1 } else { 0 };
+            pkt[0..4].copy_from_slice(&out_w.to_le_bytes());
+            pkt[4..8].copy_from_slice(&out_h.to_le_bytes());
+            pkt[8..12].copy_from_slice(&aspect_x1000.to_le_bytes());
+            pkt[12..16].copy_from_slice(&flags.to_le_bytes());
+
+            (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, final_fbo);
+            (gl.pixel_store_i)(GL_PACK_ALIGNMENT, 1);
+            (gl.read_pixels)(
+                0,
+                0,
+                out_w as c_int,
+                out_h as c_int,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                pkt[16..].as_mut_ptr() as *mut c_void,
+            );
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            let _ = tx.try_send(pkt);
+        }
+
+        if data == RETRO_HW_FRAME_BUFFER_VALID {
+            if let Some(ref mut fb) = g.hw_fb {
+                if width > fb.width || height > fb.height {
+                    fb.ensure_size(gl, width, height);
+                }
+            }
+        }
+
+        g.video_frames += 1;
+        g.last_frame_w = width;
+        g.last_frame_h = height;
+        return;
+    }
 
     (gl.disable)(GL_SCISSOR_TEST);
 
@@ -1130,14 +1441,30 @@ unsafe extern "C" fn cb_audio_sample_batch(data: *const i16, frames: usize) -> u
         return frames;
     }
     let sdl = &*g.sdl;
-    let bytes = (frames * 4) as u32;
+    let vol = g.audio_volume.load(Ordering::Relaxed).min(100);
+    let samples = frames * 2;
+    let bytes = (samples * 2) as u32;
     // Límite de latencia ~140ms para evitar acumulación de audio en PipeWire/PulseAudio
     let max_queued = (g.audio_sample_rate.max(22050) * 4 * 140) / 1000;
     let queued = (sdl.get_queued_audio_size)(g.audio_dev);
     if queued > max_queued {
         (sdl.clear_queued_audio)(g.audio_dev);
     }
-    (sdl.queue_audio)(g.audio_dev, data as *const c_void, bytes);
+    if vol >= 100 {
+        (sdl.queue_audio)(g.audio_dev, data as *const c_void, bytes);
+    } else if vol == 0 {
+        g.audio_scratch.resize(samples, 0);
+        g.audio_scratch[..samples].fill(0);
+        (sdl.queue_audio)(g.audio_dev, g.audio_scratch.as_ptr() as *const c_void, bytes);
+    } else {
+        let src = std::slice::from_raw_parts(data, samples);
+        g.audio_scratch.resize(samples, 0);
+        let gain = vol as i32;
+        for (dst, &s) in g.audio_scratch[..samples].iter_mut().zip(src.iter()) {
+            *dst = ((s as i32 * gain) / 100) as i16;
+        }
+        (sdl.queue_audio)(g.audio_dev, g.audio_scratch.as_ptr() as *const c_void, bytes);
+    }
     frames
 }
 
@@ -1176,6 +1503,14 @@ unsafe extern "C" fn cb_input_state(
             _ => 0,
         },
         RETRO_DEVICE_POINTER => {
+            if g.input.remote_ptr_active {
+                return match id {
+                    RETRO_DEVICE_ID_POINTER_X => g.input.remote_ptr_x,
+                    RETRO_DEVICE_ID_POINTER_Y => g.input.remote_ptr_y,
+                    RETRO_DEVICE_ID_POINTER_PRESSED => i16::from(g.input.remote_ptr_down),
+                    _ => 0,
+                };
+            }
             let (vx0, vy0, vx1, vy1) = g.input.viewport;
             let vw = (vx1 - vx0).max(1) as f64;
             let vh = (vy1 - vy0).max(1) as f64;
@@ -1243,6 +1578,9 @@ pub struct NativeRunArgs {
     pub states_dir: PathBuf,
     pub load_state: Option<PathBuf>,
     pub fullscreen: bool,
+    pub embedded: bool,
+    pub frame_port: Option<u16>,
+    pub volume: u8,
     pub smoke_frames: Option<u64>,
     pub dump_frame: Option<PathBuf>,
 }
@@ -1269,6 +1607,12 @@ pub fn parse_internal_player_args(args: &[String]) -> Option<NativeRunArgs> {
         states_dir: PathBuf::from(get_val("--states-dir").unwrap_or_else(|| "/tmp".into())),
         load_state: get_val("--load-state").map(PathBuf::from),
         fullscreen: args.iter().any(|a| a == "--fullscreen"),
+        embedded: args.iter().any(|a| a == "--embedded"),
+        frame_port: get_val("--frame-port").and_then(|s| s.parse().ok()),
+        volume: get_val("--volume")
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(85)
+            .min(100),
         smoke_frames: get_val("--smoke-frames").and_then(|s| s.parse().ok()),
         dump_frame: get_val("--dump-frame").map(PathBuf::from),
     })
@@ -1297,20 +1641,80 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
     let state_file = args.states_dir.join(format!("{safe_id}.state"));
     let sram_file = console_save_dir.join(format!("{safe_id}.srm"));
 
-    // Hilo lector de comandos IPC por stdin (SAVE_STATE, LOAD_STATE, FULLSCREEN, QUIT)
+    // Hilo lector de comandos IPC por stdin (SAVE_STATE, LOAD_STATE, FULLSCREEN, VOLUME <0..100>, DISK_NEXT/PREV/SET, QUIT, IN ...)
     let ipc_quit = Arc::new(AtomicBool::new(false));
     let ipc_save = Arc::new(AtomicBool::new(false));
     let ipc_load = Arc::new(AtomicBool::new(false));
     let ipc_fs = Arc::new(AtomicBool::new(false));
+    let ipc_volume = Arc::new(AtomicU8::new(args.volume.min(100)));
+    let ipc_disk = Arc::new(Mutex::new(None::<DiskCommand>));
+    let ipc_input = Arc::new(Mutex::new(RemoteInputState::default()));
     if args.smoke_frames.is_none() {
         let q = ipc_quit.clone();
         let sv = ipc_save.clone();
         let ld = ipc_load.clone();
         let fs = ipc_fs.clone();
+        let vol = ipc_volume.clone();
+        let dsk = ipc_disk.clone();
+        let inp = ipc_input.clone();
         std::thread::spawn(move || {
             let stdin = std::io::stdin();
             for line in stdin.lock().lines().map_while(Result::ok) {
-                match line.trim() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("VOLUME ") {
+                    if let Ok(v) = rest.trim().parse::<u8>() {
+                        vol.store(v.min(100), Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("DISK_SET ") {
+                    if let Ok(idx) = rest.trim().parse::<u32>() {
+                        if let Ok(mut slot) = dsk.lock() {
+                            *slot = Some(DiskCommand::Set(idx));
+                        }
+                    }
+                    continue;
+                }
+                if trimmed == "DISK_NEXT" {
+                    if let Ok(mut slot) = dsk.lock() {
+                        *slot = Some(DiskCommand::Next);
+                    }
+                    continue;
+                }
+                if trimmed == "DISK_PREV" {
+                    if let Ok(mut slot) = dsk.lock() {
+                        *slot = Some(DiskCommand::Prev);
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("IN ") {
+                    let mut p = rest.split_whitespace();
+                    let mask = p.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+                    let lx = p.next().and_then(|s| s.parse::<i16>().ok()).unwrap_or(0);
+                    let ly = p.next().and_then(|s| s.parse::<i16>().ok()).unwrap_or(0);
+                    let rx = p.next().and_then(|s| s.parse::<i16>().ok()).unwrap_or(0);
+                    let ry = p.next().and_then(|s| s.parse::<i16>().ok()).unwrap_or(0);
+                    let l2 = p.next().and_then(|s| s.parse::<i16>().ok()).unwrap_or(0);
+                    let r2 = p.next().and_then(|s| s.parse::<i16>().ok()).unwrap_or(0);
+                    let px = p.next().and_then(|s| s.parse::<i16>().ok()).unwrap_or(0);
+                    let py = p.next().and_then(|s| s.parse::<i16>().ok()).unwrap_or(0);
+                    let pdown = p.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) != 0;
+                    if let Ok(mut st) = inp.lock() {
+                        st.joypad_mask = mask;
+                        st.analog_lx = lx;
+                        st.analog_ly = ly;
+                        st.analog_rx = rx;
+                        st.analog_ry = ry;
+                        st.trigger_l2 = l2;
+                        st.trigger_r2 = r2;
+                        st.ptr_x = px;
+                        st.ptr_y = py;
+                        st.ptr_down = pdown;
+                        st.has_ptr = true;
+                    }
+                    continue;
+                }
+                match trimmed {
                     "QUIT" => {
                         q.store(true, Ordering::Relaxed);
                         break;
@@ -1323,6 +1727,29 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
             }
         });
     }
+
+    // Hilo escritor de frames hacia el proceso padre ROMVault (0 bloqueo en retro_run)
+    let frame_tx = if args.embedded {
+        if let Some(fport) = args.frame_port {
+            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+            std::thread::spawn(move || {
+                let Ok(mut stream) = StdTcpStream::connect(("127.0.0.1", fport)) else {
+                    return;
+                };
+                let _ = stream.set_nodelay(true);
+                while let Ok(pkt) = rx.recv() {
+                    if stream.write_all(&pkt).is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(tx)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     unsafe {
         let sdl = SdlApi::load()?;
@@ -1382,6 +1809,11 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
         let emulation_cfg = AppConfig::load_or_create()
             .map(|c| c.emulation)
             .unwrap_or_default();
+        let force_widescreen = emulation_cfg
+            .per_console
+            .get(&args.console)
+            .and_then(|o| o.aspect_ratio.as_deref())
+            == Some("16:9");
 
         let mut globals = Box::new(RunnerGlobals {
             system_dir: CString::new(args.bios_dir.to_string_lossy().as_ref())?,
@@ -1392,6 +1824,8 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
             pixel_format: RETRO_PIXEL_FORMAT_XRGB8888,
             hw_render: RetroHwRenderCallback::default(),
             hw_enabled: false,
+            embedded: args.embedded,
+            frame_tx,
             av_info: RetroSystemAvInfo::default(),
             shutdown_requested: false,
             sdl: &sdl as *const SdlApi,
@@ -1399,13 +1833,18 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
             window: ptr::null_mut(),
             audio_dev: 0,
             audio_sample_rate: 44100,
+            audio_volume: ipc_volume.clone(),
+            audio_scratch: Vec::new(),
+            force_widescreen,
             hw_fb: None,
             sw_fb: None,
+            stream_fb: None,
             input: InputState::default(),
             video_frames: 0,
             audio_frames: 0,
             last_frame_w: 0,
             last_frame_h: 0,
+            disk_control: None,
         });
         GLOBAL = &mut *globals as *mut RunnerGlobals;
 
@@ -1419,6 +1858,10 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
         let mut sys_info = RetroSystemInfo::default();
         retro_get_system_info(&mut sys_info);
         retro_init();
+
+        // Conectar mandos virtuales ANTES de retro_load_game (requerido por Flycast para inicializar VMU A1)
+        retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
+        retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
 
         // Cargar ROM (por ruta completa o en memoria según sys_info.need_fullpath)
         let rom_path_c = CString::new(effective_rom.to_string_lossy().as_ref())?;
@@ -1501,10 +1944,16 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
         (sdl.gl_set_attribute)(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
 
         let win_title = CString::new(format!("{} — ROMVault ({})", args.title, args.core_id))?;
-        let mut win_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
-        if args.fullscreen {
-            win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-        }
+        let win_flags = if args.embedded {
+            // Ventana oculta: 0 ventanas externas en Wayland/X11; todo se renderiza dentro de ROMVault
+            SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN
+        } else {
+            let mut f = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+            if args.fullscreen {
+                f |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+            }
+            f
+        };
         let init_w = globals.av_info.geometry.base_width.clamp(640, 1280) as c_int;
         let init_h = globals.av_info.geometry.base_height.clamp(480, 720) as c_int;
         let window = (sdl.create_window)(
@@ -1534,7 +1983,7 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
             return Err(anyhow!("SDL_GL_CreateContext ({gl_major}.{gl_minor}) falló: {}", sdl.last_error()));
         }
         (sdl.gl_make_current)(window, gl_ctx);
-        (sdl.gl_set_swap_interval)(1);
+        (sdl.gl_set_swap_interval)(if args.embedded { 0 } else { 1 });
 
         let gl = GlApi::load(&sdl)?;
         globals.gl = &gl as *const GlApi;
@@ -1566,6 +2015,10 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
                 reset_fn();
             }
         }
+
+        // Reconectar mandos virtuales tras context_reset() (Flycast inicializa el bus Maple/VMU aquí)
+        retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
+        retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
 
         // Abrir dispositivo de audio SDL2 (enruta automáticamente a PipeWire / PulseAudio)
         let desired = SdlAudioSpec {
@@ -1624,6 +2077,24 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
                 controllers.len()
             ),
         );
+
+        // Informar si el núcleo ha cargado un set multidisco (.m3u)
+        if let Some(dc) = globals.disk_control {
+            if let Some(get_num) = dc.get_num_images {
+                let total = get_num();
+                if total > 1 {
+                    let cur = dc.get_image_index.map(|f| f()).unwrap_or(0);
+                    let line = serde_json::json!({
+                        "event": "disk_info",
+                        "index": cur,
+                        "total": total,
+                        "message": format!("Disco {} / {}", cur + 1, total)
+                    });
+                    println!("RV_NATIVE:{line}");
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        }
 
         let mut is_fullscreen = args.fullscreen;
         let mut paused = false;
@@ -1777,6 +2248,39 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
                     if is_fullscreen { SDL_WINDOW_FULLSCREEN_DESKTOP } else { 0 },
                 );
             }
+            if let Some(dcmd) = ipc_disk.lock().ok().and_then(|mut slot| slot.take()) {
+                if let Some(dc) = globals.disk_control {
+                    let total = dc.get_num_images.map(|f| f()).unwrap_or(0);
+                    if total > 1 {
+                        let cur = dc.get_image_index.map(|f| f()).unwrap_or(0);
+                        let target_idx = match dcmd {
+                            DiskCommand::Next => (cur + 1) % total,
+                            DiskCommand::Prev => (cur + total - 1) % total,
+                            DiskCommand::Set(i) => i.min(total - 1),
+                        };
+                        let eject_ok = dc.set_eject_state.map(|f| f(true)).unwrap_or(false);
+                        let set_ok = dc.set_image_index.map(|f| f(target_idx)).unwrap_or(false);
+                        let insert_ok = dc.set_eject_state.map(|f| f(false)).unwrap_or(false);
+                        if eject_ok || set_ok || insert_ok {
+                            let actual = dc.get_image_index.map(|f| f()).unwrap_or(target_idx);
+                            let line = serde_json::json!({
+                                "event": "disk_changed",
+                                "index": actual,
+                                "total": total,
+                                "message": format!("Disco {} / {}", actual + 1, total)
+                            });
+                            println!("RV_NATIVE:{line}");
+                            let _ = std::io::stdout().flush();
+                        } else {
+                            emit_json_event("disk_error", "No se pudo cambiar de disco en este núcleo");
+                        }
+                    } else {
+                        emit_json_event("disk_error", "Solo hay 1 disco cargado en esta sesión");
+                    }
+                } else {
+                    emit_json_event("disk_error", "Este núcleo no expone interfaz de cambio de disco");
+                }
+            }
 
             // Actualizar estado unificado de teclado + mando
             let mut mask: u16 = 0;
@@ -1871,6 +2375,23 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
                 }
             }
 
+            // Fusionar entrada remota desde la ventana principal de ROMVault (teclado + táctil 3DS + mando web)
+            if let Ok(rem) = ipc_input.lock() {
+                mask |= rem.joypad_mask;
+                if rem.analog_lx.abs() > lx.abs() { lx = rem.analog_lx; }
+                if rem.analog_ly.abs() > ly.abs() { ly = rem.analog_ly; }
+                if rem.analog_rx.abs() > rx.abs() { rx = rem.analog_rx; }
+                if rem.analog_ry.abs() > ry.abs() { ry = rem.analog_ry; }
+                if rem.trigger_l2 > l2 { l2 = rem.trigger_l2; }
+                if rem.trigger_r2 > r2 { r2 = rem.trigger_r2; }
+                if rem.has_ptr {
+                    globals.input.remote_ptr_active = true;
+                    globals.input.remote_ptr_x = rem.ptr_x;
+                    globals.input.remote_ptr_y = rem.ptr_y;
+                    globals.input.remote_ptr_down = rem.ptr_down;
+                }
+            }
+
             globals.input.joypad_mask = mask;
             globals.input.analog_lx = lx;
             globals.input.analog_ly = ly;
@@ -1948,6 +2469,10 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
         if let Some(ref mut fb) = globals.sw_fb {
             fb.destroy(&gl);
         }
+        if let Some(ref mut fb) = globals.stream_fb {
+            fb.destroy(&gl);
+        }
+        globals.frame_tx = None;
         retro_unload_game();
         retro_deinit();
         (sdl.gl_delete_context)(gl_ctx);
@@ -2101,6 +2626,15 @@ pub fn spawn_embedded_native_session(
     if args.fullscreen {
         cmd.arg("--fullscreen");
     }
+    cmd.arg("--volume").arg(args.volume.min(100).to_string());
+    if args.embedded {
+        let hub = native_frame_hub();
+        hub.reset();
+        let fport = hub.start_ingest_listener()?;
+        cmd.arg("--embedded")
+            .arg("--frame-port")
+            .arg(fport.to_string());
+    }
 
     let mut child = cmd.spawn()?;
     let stdin = child
@@ -2193,6 +2727,7 @@ pub fn stop_native_session() -> Result<String> {
         .lock()
         .map_err(|_| anyhow!("Error de sincronización de sesión nativa"))?;
     if let Some(mut active) = slot.take() {
+        native_frame_hub().reset();
         let _ = writeln!(active.stdin, "QUIT");
         let _ = active.stdin.flush();
         for _ in 0..25 {
@@ -2268,6 +2803,11 @@ mod tests {
             "/tmp/saves",
             "--states-dir",
             "/tmp/states",
+            "--embedded",
+            "--frame-port",
+            "45678",
+            "--volume",
+            "70",
             "--smoke-frames",
             "30",
         ]
@@ -2278,7 +2818,40 @@ mod tests {
         assert_eq!(parsed.console, "dreamcast");
         assert_eq!(parsed.core_id, "flycast");
         assert_eq!(parsed.smoke_frames, Some(30));
+        assert!(parsed.embedded);
+        assert_eq!(parsed.frame_port, Some(45678));
+        assert_eq!(parsed.volume, 70);
         assert!(!parsed.fullscreen);
+    }
+
+    #[test]
+    fn frame_hub_recibe_y_distribuye_frames_rgba_por_tcp_loopback() {
+        let hub = Arc::new(NativeFrameHub::new());
+        let port = hub.start_ingest_listener().unwrap();
+        let rx = hub.subscribe();
+
+        let mut client = StdTcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut pkt = Vec::with_capacity(16 + 16);
+        pkt.extend_from_slice(&2u32.to_le_bytes());
+        pkt.extend_from_slice(&2u32.to_le_bytes());
+        pkt.extend_from_slice(&1333u32.to_le_bytes());
+        pkt.extend_from_slice(&1u32.to_le_bytes());
+        pkt.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]);
+        client.write_all(&pkt).unwrap();
+        client.flush().unwrap();
+
+        let start = Instant::now();
+        while rx.borrow().seq == 0 && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let received = rx.borrow().clone();
+        assert_eq!(received.seq, 1);
+        assert_eq!(received.width, 2);
+        assert_eq!(received.height, 2);
+        assert_eq!(received.aspect_x1000, 1333);
+        assert_eq!(received.flags, 1);
+        assert_eq!(received.rgba.len(), 16);
+        assert_eq!(&received.rgba[0..4], &[255, 0, 0, 255]);
     }
 
     #[test]

@@ -18,7 +18,6 @@
 
 	let mediaSrc = $derived(resolveMediaSrc(rom.boxart_local, rom.boxart_url));
 	let meta = $derived(consoleMetaById(rom.console));
-	let accent = $derived(meta?.accent_color ?? '#00d4ff');
 	let dlTask = $derived(findDownloadForRom(rom.id));
 
 	$effect(() => {
@@ -42,7 +41,7 @@
 		if (hoverTimer) clearTimeout(hoverTimer);
 		hoverTimer = setTimeout(() => {
 			libraryState.featured = rom;
-		}, 220);
+		}, 200);
 	}
 
 	function handleMouseLeave() {
@@ -104,118 +103,113 @@
 	onmouseleave={handleMouseLeave}
 	onclick={handleClick}
 	onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), handleClick())}
-	class="bp-card bp-focusable group relative flex shrink-0 cursor-pointer flex-col overflow-hidden rounded-2xl bg-[#141626] text-left shadow-lg"
+	class="bp-card bp-focusable group relative flex shrink-0 cursor-pointer flex-col overflow-hidden rounded-lg border border-white/[0.07] bg-[#111114] text-left shadow-lg"
 >
-	<div class="relative flex-1 overflow-hidden bg-[#0c0d18]">
+	<div class="relative flex-1 overflow-hidden bg-[#0a0a0d]">
 		{#if mediaSrc && !imgFailed}
+			<img
+				src={mediaSrc}
+				alt=""
+				aria-hidden="true"
+				loading="lazy"
+				decoding="async"
+				class="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-18 blur-lg"
+			/>
+			<div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/20 via-transparent to-[#0a0a0d]/85"></div>
 			<img
 				src={mediaSrc}
 				alt={rom.clean_title}
 				loading="lazy"
 				decoding="async"
 				onerror={handleImgError}
-				class="h-full w-full object-contain p-2"
+				class="relative z-10 h-full w-full object-contain p-2.5 drop-shadow-[0_10px_20px_rgba(0,0,0,0.8)]"
 			/>
 		{:else}
-			<div
-				class="flex h-full w-full flex-col items-center justify-center p-5 text-center"
-				style="background: linear-gradient(160deg, #1d2038 0%, #0a0b15 100%);"
-			>
-				<div
-					class="mb-3 rounded-lg px-2.5 py-0.5 text-[10px] font-black uppercase tracking-[0.22em]"
-					style="color: {accent}; background: {accent}22;"
-				>
+			<div class="flex h-full w-full flex-col items-center justify-center bg-gradient-to-b from-[#16161b] to-[#0a0a0d] p-5 text-center">
+				<div class="mb-2.5 text-[10px] font-semibold uppercase tracking-[0.2em] text-zinc-400">
 					{meta?.short_name ?? rom.console.toUpperCase()}
 				</div>
-				<div class="line-clamp-4 text-base font-extrabold leading-snug text-white">
+				<div class="line-clamp-4 text-sm font-semibold leading-snug text-zinc-100">
 					{rom.clean_title}
 				</div>
 				{#if rom.region}
-					<div class="mt-2 text-[11px] font-medium text-slate-400">{rom.region}</div>
+					<div class="mt-2 text-[11px] text-zinc-500">{rom.region}</div>
 				{/if}
 			</div>
 		{/if}
 
-		<div class="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-[#0d0e1a] to-transparent"></div>
-
-		<div class="absolute inset-x-2.5 top-2.5 flex items-center justify-between gap-1.5">
-			<span
-				class="rounded-md bg-[#090a14]/90 px-2 py-0.5 text-[10px] font-black uppercase tracking-wider"
-				style="color: {accent};"
-			>
-				{meta?.short_name ?? rom.console.toUpperCase()}
-			</span>
-
-			<div class="flex items-center gap-1">
-				{#if rom.local_path}
-					<span class="rounded-md bg-emerald-500 px-1.5 py-0.5 text-[9px] font-black uppercase text-slate-950">
-						{t('card.ready')}
+		<!-- Indicadores sobrios solo cuando aportan información real -->
+		{#if rom.local_path || (rom.disc_count ?? 1) > 1}
+			<div class="absolute right-2 top-2 z-20 flex items-center gap-1">
+				{#if (rom.disc_count ?? 1) > 1}
+					<span class="rounded bg-black/80 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-zinc-200 backdrop-blur-sm">
+						{rom.disc_count}D
 					</span>
 				{/if}
-				{#if rom.dat_verified}
-					<span class="flex h-6 w-6 items-center justify-center rounded-md bg-[#090a14]/90 text-emerald-300" title={t('card.verifiedDat')}>
-						<Icon name="shield-check" size={13} />
+				{#if rom.local_path}
+					<span
+						class="flex items-center gap-1 rounded bg-black/80 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-zinc-200 backdrop-blur-sm"
+						title={t('card.ready')}
+					>
+						<span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+						<span>{t('card.ready')}</span>
 					</span>
 				{/if}
 			</div>
-		</div>
-
-		<!-- Overlay de acciones rápidas estilo Netflix -->
-		<div class="absolute inset-x-2.5 bottom-2.5 flex items-center justify-between gap-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-			<button
-				type="button"
-				onclick={quickPlay}
-				class="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-white py-2 text-xs font-black text-slate-950 hover:bg-[#00d4ff]"
-			>
-				<Icon name="play" size={13} />
-				<span>{t('card.play')}</span>
-			</button>
-			{#if !rom.local_path}
-				<button
-					type="button"
-					onclick={quickDownload}
-					class="flex h-8 w-8 items-center justify-center rounded-xl bg-[#090a14]/92 text-white hover:bg-[#00d4ff] hover:text-slate-950"
-					title={t('card.download')}
-				>
-					<Icon name="download" size={14} />
-				</button>
-			{/if}
-			<button
-				type="button"
-				onclick={quickFav}
-				class="flex h-8 w-8 items-center justify-center rounded-xl bg-[#090a14]/92 {rom.is_favorite ? 'text-rose-400' : 'text-white hover:text-rose-300'}"
-				title={t('card.myList')}
-			>
-				<Icon name={rom.is_favorite ? 'heart-filled' : 'heart'} size={14} />
-			</button>
-		</div>
+		{/if}
 
 		{#if dlTask}
-			<div class="absolute inset-x-2.5 bottom-2.5 rounded-xl bg-[#090a14]/95 p-2">
-				<div class="mb-1 flex items-center justify-between text-[10px] font-bold text-[#00d4ff]">
-					<span>{translateDownloadStatus(dlTask.status)}</span>
-					<span>{dlTask.progress_pct.toFixed(0)}%</span>
+			<div class="absolute inset-x-2 bottom-2 z-20 rounded-md border border-white/10 bg-[#09090c]/95 p-2 shadow-lg">
+				<div class="mb-1 flex items-center justify-between text-[10px] font-semibold text-zinc-200">
+					<span class="truncate">{translateDownloadStatus(dlTask.status)}</span>
+					<span class="shrink-0 tabular-nums text-[#00d4ff]">{dlTask.progress_pct.toFixed(0)}%</span>
 				</div>
-				<div class="h-1.5 overflow-hidden rounded-full bg-white/15">
-					<div class="h-full rounded-full bg-[#00d4ff]" style="width: {dlTask.progress_pct}%"></div>
+				<div class="h-1 overflow-hidden rounded-full bg-white/15">
+					<div class="h-full rounded-full bg-[#00d4ff] transition-[width] duration-200" style="width: {dlTask.progress_pct}%"></div>
 				</div>
+			</div>
+		{:else}
+			<!-- Acciones rápidas sobrias al pasar o enfocar -->
+			<div class="absolute inset-x-2 bottom-2 z-20 flex items-center gap-1.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100">
+				<button
+					type="button"
+					onclick={quickPlay}
+					class="flex flex-1 items-center justify-center gap-1.5 rounded-md bg-white py-1.5 text-xs font-bold text-black shadow-md transition hover:bg-zinc-200"
+				>
+					<Icon name="play" size={12} />
+					<span>{t('card.play')}</span>
+				</button>
+				{#if !rom.local_path}
+					<button
+						type="button"
+						onclick={quickDownload}
+						class="flex h-7 w-7 items-center justify-center rounded-md border border-white/15 bg-black/85 text-zinc-200 shadow-md transition hover:bg-white hover:text-black"
+						title={t('card.download')}
+					>
+						<Icon name="download" size={13} />
+					</button>
+				{/if}
+				<button
+					type="button"
+					onclick={quickFav}
+					class="flex h-7 w-7 items-center justify-center rounded-md border border-white/15 bg-black/85 shadow-md transition {rom.is_favorite ? 'text-white' : 'text-zinc-300 hover:text-white'}"
+					title={t('card.myList')}
+				>
+					<Icon name={rom.is_favorite ? 'heart-filled' : 'heart'} size={13} />
+				</button>
 			</div>
 		{/if}
 	</div>
 
-	<div class="flex flex-col gap-0.5 bg-[#101220] px-3.5 py-3">
-		<h3 class="truncate text-sm font-bold text-white group-hover:text-[#00d4ff]">
+	<div class="flex flex-col gap-0.5 bg-[#111114] px-3 py-2.5">
+		<h3 class="truncate text-[13px] font-semibold text-zinc-100 group-hover:text-white">
 			{rom.clean_title}
 		</h3>
-		<div class="flex items-center justify-between gap-2 text-[11px] font-medium text-slate-400">
+		<div class="flex items-center justify-between gap-2 text-[11px] font-medium text-zinc-500">
 			<span class="truncate">
-				{#if rom.available_regions && rom.available_regions.length > 1}
-					{t('home.regionsCount', { count: rom.available_regions.length })}
-				{:else}
-					{rom.region ?? 'Global'}
-				{/if}
+				{meta?.short_name ?? rom.console.toUpperCase()} · {#if rom.available_regions && rom.available_regions.length > 1}{t('home.regionsCount', { count: rom.available_regions.length })}{:else}{rom.region ?? 'Global'}{/if}
 			</span>
-			<span class="shrink-0 tabular-nums text-slate-300">{formatBytes(rom.file_size)}</span>
+			<span class="shrink-0 tabular-nums text-zinc-400">{formatBytes(rom.file_size)}</span>
 		</div>
 	</div>
 </div>

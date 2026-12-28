@@ -4,9 +4,11 @@
 	import { fly, fade } from 'svelte/transition';
 	import { page } from '$app/state';
 	import { getCurrentWindow } from '@tauri-apps/api/window';
+	import { getCurrentWebview } from '@tauri-apps/api/webview';
 	import Navbar from '$lib/components/Navbar.svelte';
 	import DownloadQueue from '$lib/components/DownloadQueue.svelte';
 	import GamepadHints from '$lib/components/GamepadHints.svelte';
+	import ImportModal from '$lib/components/ImportModal.svelte';
 	import { startGamepadEngine } from '$lib/gamepad/gamepad';
 	import { initDownloadListeners } from '$lib/stores/downloads.svelte';
 	import { api, initMediaBaseUrl } from '$lib/stores/api';
@@ -14,6 +16,9 @@
 	import { addToast, libraryState, loadConsolesAndStats, updateRomInShelves } from '$lib/stores/library.svelte';
 
 	let { children } = $props();
+	let dragHover = $state(false);
+	let dropImportOpen = $state(false);
+	let droppedPaths = $state<string[]>([]);
 
 	onMount(() => {
 		void initMediaBaseUrl();
@@ -74,6 +79,31 @@
 			}
 		};
 
+		let unlistenDrag: (() => void) | null = null;
+		try {
+			void getCurrentWebview()
+				.onDragDropEvent((event) => {
+					if (page.url.pathname.startsWith('/play/')) return;
+					if (event.payload.type === 'over' || event.payload.type === 'enter') {
+						dragHover = true;
+					} else if (event.payload.type === 'leave') {
+						dragHover = false;
+					} else if (event.payload.type === 'drop') {
+						dragHover = false;
+						if (event.payload.paths && event.payload.paths.length > 0) {
+							droppedPaths = [...event.payload.paths];
+							dropImportOpen = true;
+						}
+					}
+				})
+				.then((fn) => {
+					unlistenDrag = fn;
+				})
+				.catch(() => {});
+		} catch {
+			// fuera de Tauri
+		}
+
 		window.addEventListener('romvault:toggle-favorite', onFav);
 		window.addEventListener('keydown', onKeydown);
 		window.addEventListener('wheel', onWheel, { passive: false });
@@ -83,6 +113,7 @@
 		window.addEventListener('touchmove', onTouchMove, { passive: false });
 		return () => {
 			stopGamepad();
+			unlistenDrag?.();
 			window.removeEventListener('romvault:toggle-favorite', onFav);
 			window.removeEventListener('keydown', onKeydown);
 			window.removeEventListener('wheel', onWheel);
@@ -94,10 +125,10 @@
 	});
 </script>
 
-<div class="flex min-h-screen flex-col text-slate-100">
+<div class="flex min-h-screen flex-col bg-[#060608] text-zinc-100">
 	<Navbar />
 
-	<main class="flex-1 pb-14">
+	<main class="flex-1 pb-12">
 		{#key page.url.pathname}
 			<div in:fade={{ duration: 120 }}>
 				{@render children()}
@@ -108,19 +139,33 @@
 	<DownloadQueue />
 	<GamepadHints />
 
+	{#if dragHover}
+		<div class="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-8">
+			<div class="rounded-2xl border border-dashed border-white/40 bg-[#111114] px-10 py-8 text-center shadow-2xl">
+				<p class="text-lg font-bold tracking-tight text-white">{t('import.dropOverlay')}</p>
+			</div>
+		</div>
+	{/if}
+
+	<ImportModal
+		bind:openModal={dropImportOpen}
+		initialPaths={droppedPaths}
+		onClose={() => (droppedPaths = [])}
+	/>
+
 	<!-- Notificaciones toast -->
 	<div class="pointer-events-none fixed right-6 top-20 z-50 flex flex-col gap-2">
-		{#each libraryState.toasts as t (t.id)}
+		{#each libraryState.toasts as toast (toast.id)}
 			<div
-				in:fly={{ x: 24, duration: 160 }}
+				in:fly={{ x: 20, duration: 160 }}
 				out:fade={{ duration: 120 }}
-				class="pointer-events-auto max-w-sm rounded-2xl border px-4 py-3 text-sm font-semibold shadow-xl {t.kind === 'success'
-					? 'border-emerald-400/40 bg-emerald-950 text-emerald-200'
-					: t.kind === 'error'
-						? 'border-rose-400/40 bg-rose-950 text-rose-200'
-						: 'border-[#00d4ff]/35 bg-[#161b33] text-slate-100'}"
+				class="pointer-events-auto max-w-sm rounded-lg border px-4 py-3 text-sm font-medium shadow-2xl {toast.kind === 'success'
+					? 'border-emerald-500/35 bg-[#0d1612] text-emerald-200'
+					: toast.kind === 'error'
+						? 'border-rose-500/35 bg-[#190e10] text-rose-200'
+						: 'border-white/15 bg-[#141418] text-zinc-100'}"
 			>
-				{t.text}
+				{toast.text}
 			</div>
 		{/each}
 	</div>

@@ -59,6 +59,10 @@ pub struct PlayerInfo {
     pub core_installed: bool,
     pub is_downloaded: bool,
     pub needs_bios_warning: Option<String>,
+    /// Ajustes estandarizados efectivos para esta consola (`fit`|`fill`|`integer`, `smooth`|`sharp`|`crt`, 0..100)
+    pub display_mode: String,
+    pub video_filter: String,
+    pub volume: u8,
 }
 
 /// Comprueba si existen los archivos BIOS de Nintendo DS necesarios para melonDS.
@@ -139,8 +143,9 @@ pub fn ejs_core_for_console_and_file(
             }
         }
         "ps1" => {
-            if low_file.ends_with(".7z") {
-                // Los archivos .7z multipista grandes se ejecutan mejor en el motor nativo embebido
+            if low_file.ends_with(".7z") || has_bios {
+                // Con BIOS retail PS1 usamos SwanStation GL embebido (PGXP + HD 2x/3x);
+                // con .7z grandes usamos PCSX-ReARMed GL embebido
                 None
             } else {
                 // pcsx_rearmed WASM soporta .chd, .zip, .bin, .cue y .pbp con HLE BIOS integrado sin errores
@@ -171,9 +176,32 @@ pub fn build_player_info_for_rom(
     is_downloaded: bool,
     has_bios: bool,
 ) -> PlayerInfo {
+    build_player_info_for_rom_with_config(
+        port,
+        rom_id,
+        console,
+        file_name,
+        is_downloaded,
+        has_bios,
+        &EmulationConfig::default(),
+    )
+}
+
+pub fn build_player_info_for_rom_with_config(
+    port: u16,
+    rom_id: &str,
+    console: &str,
+    file_name: &str,
+    is_downloaded: bool,
+    has_bios: bool,
+    emulation: &EmulationConfig,
+) -> PlayerInfo {
     let bios_dir = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("Games/BIOS");
+    let display_mode = presets::effective_display_mode(console, emulation);
+    let video_filter = presets::effective_video_filter(console, emulation);
+    let volume = presets::effective_volume(emulation);
 
     if port != 0 {
         if let Some((core, label)) = ejs_core_for_console_and_file(console, file_name, has_bios) {
@@ -188,6 +216,9 @@ pub fn build_player_info_for_rom(
                 core_installed: true,
                 is_downloaded,
                 needs_bios_warning: None,
+                display_mode,
+                video_filter,
+                volume,
             };
         }
     }
@@ -207,12 +238,19 @@ pub fn build_player_info_for_rom(
             console: console.to_string(),
             supported_in_app: true,
             engine_type: "native".to_string(),
-            player_url: String::new(),
+            player_url: if port != 0 {
+                format!("http://127.0.0.1:{port}")
+            } else {
+                String::new()
+            },
             core_name: spec.core_id.to_string(),
             engine_label: spec.engine_label.to_string(),
             core_installed: installed,
             is_downloaded,
             needs_bios_warning,
+            display_mode,
+            video_filter,
+            volume,
         };
     }
 
@@ -231,6 +269,9 @@ pub fn build_player_info_for_rom(
         core_installed: false,
         is_downloaded,
         needs_bios_warning: None,
+        display_mode,
+        video_filter,
+        volume,
     }
 }
 
@@ -502,6 +543,11 @@ pub fn render_player_html_with_options(
     let opts_json = serde_json::to_string(&presets::build_wasm_options_json(console, core, emulation))
         .unwrap_or_else(|_| "{}".to_string())
         .replace("</", "<\\/");
+    let display_mode = presets::effective_display_mode(console, emulation);
+    let video_filter = presets::effective_video_filter(console, emulation);
+    let volume_f = format!("{:.2}", f64::from(presets::effective_volume(emulation)) / 100.0);
+    let js_display_mode = js_safe_string(&display_mode);
+    let js_video_filter = js_safe_string(&video_filter);
 
     let bios_block = if let Some(bname) = bios_name {
         if console == "ps1" {
@@ -530,18 +576,93 @@ pub fn render_player_html_with_options(
   <title>{html_title} — ROMVault Player</title>
   <style>
     html, body {{
-      margin: 0; padding: 0; width: 100%; height: 100%;
-      overflow: hidden; background: #07080f; color: #f8fafc;
+      margin: 0; padding: 0; width: 100vw; height: 100vh;
+      overflow: hidden; background: #000000; color: #f8fafc;
       font-family: Inter, system-ui, sans-serif;
       touch-action: none;
     }}
-    #game {{ width: 100%; height: 100%; }}
+    #game, .ejs_parent, .ejs_game, .ejs_canvas_parent {{
+      width: 100vw !important;
+      height: 100vh !important;
+      max-width: none !important;
+      max-height: none !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      background: #000000 !important;
+    }}
+    .ejs_canvas_parent {{
+      display: flex !important;
+      align-items: center !important;
+      justify-content: center !important;
+    }}
+    #game canvas.ejs_canvas {{
+      width: 100% !important;
+      height: 100% !important;
+      display: block !important;
+      object-fit: contain;
+    }}
+    body.rv-mode-fill #game canvas.ejs_canvas {{
+      object-fit: fill !important;
+    }}
+    body.rv-filter-sharp #game canvas.ejs_canvas {{
+      image-rendering: pixelated !important;
+      image-rendering: crisp-edges !important;
+    }}
+    body.rv-filter-crt::after {{
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 9998;
+      background:
+        repeating-linear-gradient(
+          to bottom,
+          rgba(0, 0, 0, 0) 0px,
+          rgba(0, 0, 0, 0) 2px,
+          rgba(0, 0, 0, 0.22) 3px
+        ),
+        radial-gradient(circle at center, rgba(0,0,0,0) 68%, rgba(0,0,0,0.38) 100%);
+    }}
   </style>
 </head>
 <body>
   <div id="game"></div>
   <script>
     const ROM_ID = {js_rom_id};
+    let rvDisplayMode = {js_display_mode};
+    let rvVideoFilter = {js_video_filter};
+    const applyDisplayStyle = () => {{
+      document.body.classList.toggle('rv-mode-fill', rvDisplayMode === 'fill');
+      document.body.classList.toggle('rv-filter-sharp', rvVideoFilter === 'sharp');
+      document.body.classList.toggle('rv-filter-crt', rvVideoFilter === 'crt');
+      const canvas = document.querySelector('#game canvas');
+      if (canvas) {{
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 720;
+        if (rvDisplayMode === 'fill') {{
+          canvas.style.setProperty('width', '100vw', 'important');
+          canvas.style.setProperty('height', '100vh', 'important');
+          canvas.style.setProperty('object-fit', 'fill', 'important');
+        }} else if (rvDisplayMode === 'integer' && canvas.width > 0 && canvas.height > 0) {{
+          const scale = Math.floor(Math.min(vw / canvas.width, vh / canvas.height));
+          if (scale >= 1) {{
+            canvas.style.setProperty('width', (canvas.width * scale) + 'px', 'important');
+            canvas.style.setProperty('height', (canvas.height * scale) + 'px', 'important');
+            canvas.style.setProperty('object-fit', 'contain', 'important');
+          }} else {{
+            canvas.style.setProperty('width', '100vw', 'important');
+            canvas.style.setProperty('height', '100vh', 'important');
+            canvas.style.setProperty('object-fit', 'contain', 'important');
+          }}
+        }} else {{
+          canvas.style.setProperty('width', '100vw', 'important');
+          canvas.style.setProperty('height', '100vh', 'important');
+          canvas.style.setProperty('object-fit', 'contain', 'important');
+        }}
+      }}
+    }};
+    applyDisplayStyle();
+    window.addEventListener('resize', applyDisplayStyle);
     const reportTelemetry = (kind, message) => {{
       const payload = {{ rom_id: ROM_ID, core: {js_core}, kind, message: String(message || '') }};
       try {{
@@ -602,9 +723,10 @@ pub fn render_player_html_with_options(
     window.EJS_startOnLoaded = true;
     window.EJS_threads = false;
     window.EJS_disableDatabases = true;
-    window.EJS_volume = 0.85;
+    window.EJS_disableLocalStorage = true;
+    window.EJS_volume = {volume_f};
     window.EJS_color = '#00d4ff';
-    window.EJS_backgroundColor = '#07080f';
+    window.EJS_backgroundColor = '#000000';
     window.EJS_defaultOptions = {opts_json};
     window.EJS_Buttons = {{
       playPause: true, restart: true, mute: true, settings: true,
@@ -655,6 +777,13 @@ pub fn render_player_html_with_options(
     window.EJS_onGameStart = () => {{
       reportTelemetry('started', 'Juego arrancado: ' + {js_file});
       window.parent && window.parent.postMessage({{ type: 'romvault:game-started', core: {js_core} }}, '*');
+      applyDisplayStyle();
+      setTimeout(applyDisplayStyle, 250);
+      setTimeout(applyDisplayStyle, 1000);
+      try {{
+        const emu = window.EJS_emulator;
+        if (emu && typeof emu.handleResize === 'function') emu.handleResize();
+      }} catch (_) {{}}
       const unlockAudio = () => {{
         try {{
           const ctx = window.EJS_emulator?.gameManager?.Module?.AL?.currentCtx?.audioCtx;
@@ -670,10 +799,22 @@ pub fn render_player_html_with_options(
     }};
     window.addEventListener('beforeunload', () => {{ persistSram(); }});
 
-    // Puente de save states y SRAM persistentes con el contenedor de ROMVault
+    // Puente de save states, SRAM y controles de pantalla/volumen con el HUD de ROMVault
     window.addEventListener('message', async (ev) => {{
       const msg = ev.data || {{}};
       try {{
+        if (msg.type === 'romvault:display-config') {{
+          if (msg.displayMode) rvDisplayMode = String(msg.displayMode);
+          if (msg.videoFilter) rvVideoFilter = String(msg.videoFilter);
+          applyDisplayStyle();
+          if (typeof msg.volume === 'number' && window.EJS_emulator) {{
+            const v = Math.max(0, Math.min(1, msg.volume / 100));
+            if (typeof window.EJS_emulator.setVolume === 'function') {{
+              window.EJS_emulator.setVolume(v);
+            }}
+          }}
+          return;
+        }}
         const emu = window.EJS_emulator;
         if (!emu || !emu.gameManager) return;
         if (msg.type === 'romvault:save-state') {{
@@ -768,6 +909,68 @@ async fn handle_connection(mut stream: TcpStream, state: PlayerServerState) -> s
             head_only,
         )
         .await;
+    }
+
+    // Stream binario de frames RGBA del motor Libretro GL embebido (0 ventanas externas)
+    if path == "/native/stream" {
+        let head = "HTTP/1.1 200 OK\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Cache-Control: no-store\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Connection: close\r\n\r\n";
+        stream.write_all(head.as_bytes()).await?;
+        stream.flush().await?;
+        if head_only {
+            return Ok(());
+        }
+
+        let hub = native_host::native_frame_hub();
+        let mut rx = hub.subscribe();
+        let mut last_seq = 0u64;
+
+        loop {
+            let pkt = rx.borrow_and_update().clone();
+            if pkt.seq != 0 && pkt.seq != last_seq && pkt.width > 0 && pkt.height > 0 && !pkt.rgba.is_empty() {
+                last_seq = pkt.seq;
+                let mut hdr = [0u8; 16];
+                hdr[0..4].copy_from_slice(&pkt.width.to_le_bytes());
+                hdr[4..8].copy_from_slice(&pkt.height.to_le_bytes());
+                hdr[8..12].copy_from_slice(&pkt.aspect_x1000.to_le_bytes());
+                hdr[12..16].copy_from_slice(&pkt.flags.to_le_bytes());
+                if stream.write_all(&hdr).await.is_err() || stream.write_all(&pkt.rgba).await.is_err() {
+                    break;
+                }
+                if stream.flush().await.is_err() {
+                    break;
+                }
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+        return Ok(());
+    }
+
+    // Canal ultrarrápido de entrada (teclado / ratón táctil 3DS / mando) hacia el motor nativo embebido
+    if path == "/native/input" && method == "POST" {
+        let mut body = header_buf[header_end..].to_vec();
+        let cap = content_length.min(512);
+        while body.len() < cap {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        if body.len() > cap {
+            body.truncate(cap);
+        }
+        let line = String::from_utf8_lossy(&body);
+        let trimmed = line.trim();
+        if trimmed.starts_with("IN ") || trimmed.starts_with("VOLUME ") {
+            let _ = native_host::send_native_command(trimmed);
+        }
+        return write_response(&mut stream, "200 OK", "text/plain", &[], b"ok", false).await;
     }
 
     // Telemetría del reproductor embebido para diagnóstico real
@@ -1232,7 +1435,9 @@ mod tests {
         assert!(html.contains("window.EJS_biosUrl = '/bios/ps1/ps1_bios.zip'"));
         assert!(html.contains("'/home/web_user/retroarch/system/scph5501.bin': '/bios/ps1/scph5501.bin'"));
         assert!(html.contains("window.EJS_disableDatabases = true"));
+        assert!(html.contains("window.EJS_disableLocalStorage = true"));
         assert!(html.contains("window.EJS_threads = false"));
+        assert!(html.contains("romvault:display-config"));
         assert!(html.contains("beetle_psx_hw_pgxp_mode"));
         assert!(html.contains("/sram/rom_123"));
         assert!(html.contains("/telemetry"));
@@ -1304,6 +1509,9 @@ mod tests {
             game_key: "test".into(),
             available_regions: vec![],
             sources_count: 1,
+            disc_number: None,
+            disc_total: None,
+            disc_count: 1,
         };
         db.with_conn(|c| upsert_local_rom(c, &entry)).unwrap();
 

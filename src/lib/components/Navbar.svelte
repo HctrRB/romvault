@@ -4,17 +4,18 @@
 	import { page } from '$app/state';
 	import { getCurrentWindow } from '@tauri-apps/api/window';
 	import Icon from './Icon.svelte';
+	import BrandLogo from './BrandLogo.svelte';
 	import { activeDownloadCount, toggleDrawer } from '$lib/stores/downloads.svelte';
 	import { gamepadState } from '$lib/stores/gamepad.svelte';
 	import { i18nState, switchAndPersistLocale, t, type TranslationKey } from '$lib/stores/i18n.svelte';
 	import { libraryState } from '$lib/stores/library.svelte';
 
-	const tabs: { href: string; labelKey: TranslationKey; icon: string }[] = [
-		{ href: '/', labelKey: 'nav.home', icon: 'home' },
-		{ href: '/search', labelKey: 'nav.explore', icon: 'search' },
-		{ href: '/mylist', labelKey: 'nav.mylist', icon: 'heart' },
-		{ href: '/downloads', labelKey: 'nav.downloads', icon: 'download' },
-		{ href: '/settings', labelKey: 'nav.settings', icon: 'settings' }
+	const tabs: { href: string; labelKey: TranslationKey }[] = [
+		{ href: '/', labelKey: 'nav.home' },
+		{ href: '/search', labelKey: 'nav.explore' },
+		{ href: '/mylist', labelKey: 'nav.mylist' },
+		{ href: '/downloads', labelKey: 'nav.downloads' },
+		{ href: '/settings', labelKey: 'nav.settings' }
 	];
 
 	function toggleLanguage() {
@@ -23,15 +24,19 @@
 
 	let activeCount = $derived(activeDownloadCount());
 	let scrolled = $state(false);
+	let searchOpen = $state(false);
 	let quickQuery = $state('');
 	let searchInput: HTMLInputElement | undefined = $state();
 
 	onMount(() => {
-		const onScroll = () => (scrolled = window.scrollY > 28);
+		const onScroll = () => (scrolled = window.scrollY > 24);
 		const onKey = (e: KeyboardEvent) => {
 			if ((e.ctrlKey && e.key.toLowerCase() === 'k') || (e.key === '/' && (e.target as HTMLElement)?.tagName !== 'INPUT')) {
 				e.preventDefault();
-				searchInput?.focus();
+				searchOpen = true;
+				requestAnimationFrame(() => searchInput?.focus());
+			} else if (e.key === 'Escape' && searchOpen) {
+				searchOpen = false;
 			}
 		};
 		window.addEventListener('scroll', onScroll, { passive: true });
@@ -42,9 +47,15 @@
 		};
 	});
 
+	function openSearch() {
+		searchOpen = true;
+		requestAnimationFrame(() => searchInput?.focus());
+	}
+
 	function submitQuickSearch(e: Event) {
 		e.preventDefault();
 		const q = quickQuery.trim();
+		searchOpen = false;
 		goto(q ? `/search?q=${encodeURIComponent(q)}` : '/search');
 	}
 
@@ -72,67 +83,77 @@
 </script>
 
 <header
-	class="fixed inset-x-0 top-0 z-40 flex items-center justify-between gap-4 px-6 py-3 transition-colors duration-200 lg:px-10 {scrolled
-		? 'border-b border-white/10 bg-[#07080f]/96 shadow-xl'
-		: 'bg-gradient-to-b from-[#07080f]/95 via-[#07080f]/65 to-transparent'}"
+	class="fixed inset-x-0 top-0 z-40 flex h-16 items-center justify-between gap-4 px-6 transition-colors duration-200 lg:px-10 {scrolled
+		? 'border-b border-white/[0.08] bg-[#060608]/95 backdrop-blur-md'
+		: 'bg-gradient-to-b from-[#060608]/92 via-[#060608]/55 to-transparent'}"
 >
-	<div class="flex items-center gap-6">
+	<!-- Marca sobria estilo streaming -->
+	<div class="flex items-center gap-8">
 		<a
 			href="/"
 			data-bp-focus="true"
-			class="bp-focusable flex items-center gap-2.5 rounded-xl px-1.5 py-1 text-white transition hover:opacity-90"
+			class="bp-focusable rounded-md px-1 py-0.5 transition hover:opacity-85"
 		>
-			<div class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#00d4ff] via-sky-500 to-indigo-600 shadow-lg shadow-[#00d4ff]/30">
-				<Icon name="gamepad" size={20} class="text-slate-950" />
-			</div>
-			<div class="leading-none">
-				<div class="text-xl font-black tracking-tight text-white">ROM<span class="text-[#00d4ff]">Vault</span></div>
-				<div class="mt-0.5 text-[9px] font-bold uppercase tracking-[0.26em] text-slate-400">Open Arcade</div>
-			</div>
+			<BrandLogo size={26} />
 		</a>
 
-		<nav class="hidden items-center gap-1 md:flex">
+		<!-- Navegación tipográfica limpia (estilo Max / HBO) -->
+		<nav class="hidden items-center gap-6 md:flex">
 			{#each tabs as tab}
 				<a
 					href={tab.href}
 					data-bp-focus="true"
-					class="bp-focusable relative flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-sm font-semibold transition {isActive(tab.href)
-						? 'bg-white text-slate-950 shadow-lg'
-						: 'text-slate-300 hover:bg-white/10 hover:text-white'}"
+					class="bp-focusable relative flex items-center gap-1.5 rounded-sm px-0.5 py-1.5 text-[13px] tracking-wide transition {isActive(tab.href)
+						? 'font-semibold text-white'
+						: 'font-medium text-zinc-400 hover:text-white'}"
 				>
 					<span>{t(tab.labelKey)}</span>
 					{#if tab.href === '/downloads' && activeCount > 0}
-						<span
-							class="ml-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-black {isActive(tab.href)
-								? 'bg-[#00d4ff] text-slate-950'
-								: 'bg-[#e50914] text-white'}"
-						>
-							{activeCount}
-						</span>
+						<span class="h-1.5 w-1.5 rounded-full bg-[#00d4ff]" aria-label={String(activeCount)}></span>
+					{/if}
+					{#if isActive(tab.href)}
+						<span class="absolute inset-x-0 -bottom-0.5 h-[2px] rounded-full bg-white"></span>
 					{/if}
 				</a>
 			{/each}
 		</nav>
 	</div>
 
-	<div class="flex items-center gap-2.5">
-		<form onsubmit={submitQuickSearch} class="relative hidden sm:block">
-			<Icon name="search" size={15} class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-			<input
-				bind:this={searchInput}
-				bind:value={quickQuery}
-				type="text"
-				placeholder={t('nav.searchPlaceholder')}
-				class="w-44 rounded-full border border-white/10 bg-[#0c0e1a]/92 py-1.5 pl-9 pr-3 text-xs font-medium text-white placeholder-slate-400 outline-none transition-[width,border-color] focus:w-64 focus:border-[#00d4ff] focus:bg-[#0c0f1e]"
-			/>
-		</form>
+	<!-- Utilidades compactas -->
+	<div class="flex items-center gap-2">
+		{#if searchOpen}
+			<form onsubmit={submitQuickSearch} class="relative hidden sm:block">
+				<Icon name="search" size={15} class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" />
+				<input
+					bind:this={searchInput}
+					bind:value={quickQuery}
+					onblur={() => {
+						if (!quickQuery.trim()) searchOpen = false;
+					}}
+					type="text"
+					placeholder={t('nav.searchPlaceholder')}
+					class="w-60 rounded-md border border-white/15 bg-[#111114] py-1.5 pl-9 pr-3 text-xs font-medium text-white placeholder-zinc-500 outline-none transition focus:border-white/40"
+				/>
+			</form>
+		{:else}
+			<button
+				type="button"
+				data-bp-focus="true"
+				onclick={openSearch}
+				class="bp-focusable flex h-9 w-9 items-center justify-center rounded-md text-zinc-300 transition hover:bg-white/[0.08] hover:text-white"
+				title={t('nav.searchPlaceholder')}
+				aria-label={t('nav.searchPlaceholder')}
+			>
+				<Icon name="search" size={17} />
+			</button>
+		{/if}
 
 		{#if gamepadState.connected}
 			<div
-				class="hidden items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-bold text-emerald-300 xl:flex"
+				class="hidden h-9 items-center gap-1.5 rounded-md border border-white/10 bg-[#111114] px-2.5 text-[11px] font-medium text-zinc-300 xl:flex"
 				title={gamepadState.name}
 			>
-				<span class="h-2 w-2 animate-pulse rounded-full bg-emerald-400"></span>
+				<span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
 				<Icon name="gamepad" size={13} />
 			</div>
 		{/if}
@@ -140,8 +161,23 @@
 		<button
 			type="button"
 			data-bp-focus="true"
+			onclick={() => toggleDrawer()}
+			class="bp-focusable relative flex h-9 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.08] hover:text-white"
+			title={t('nav.queueTitle')}
+		>
+			<Icon name="download" size={16} />
+			{#if activeCount > 0}
+				<span class="flex h-4 min-w-4 items-center justify-center rounded-full bg-[#00d4ff] px-1 text-[10px] font-bold text-black">
+					{activeCount}
+				</span>
+			{/if}
+		</button>
+
+		<button
+			type="button"
+			data-bp-focus="true"
 			onclick={toggleLanguage}
-			class="bp-focusable flex h-9 items-center justify-center rounded-full border border-white/10 bg-[#151728]/92 px-3 text-[11px] font-black uppercase tracking-wider text-slate-100 transition hover:border-[#00d4ff]/50 hover:text-[#00d4ff]"
+			class="bp-focusable flex h-8 items-center justify-center rounded-md border border-white/[0.12] px-2.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-300 transition hover:border-white/30 hover:text-white"
 			title={t('nav.languageTitle')}
 			aria-label={t('nav.languageTitle')}
 		>
@@ -151,24 +187,8 @@
 		<button
 			type="button"
 			data-bp-focus="true"
-			onclick={() => toggleDrawer()}
-			class="bp-focusable relative flex h-9 items-center gap-1.5 rounded-full border border-white/10 bg-[#151728]/92 px-3 text-xs font-bold text-slate-100 transition hover:bg-white/15"
-			title={t('nav.queueTitle')}
-		>
-			<Icon name="download" size={15} />
-			<span class="hidden lg:inline">{t('nav.queue')}</span>
-			{#if activeCount > 0}
-				<span class="flex h-4 min-w-4 items-center justify-center rounded-full bg-[#00d4ff] px-1 text-[10px] font-black text-slate-950">
-					{activeCount}
-				</span>
-			{/if}
-		</button>
-
-		<button
-			type="button"
-			data-bp-focus="true"
 			onclick={toggleFullscreen}
-			class="bp-focusable flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-[#151728]/92 text-slate-100 transition hover:bg-white/15"
+			class="bp-focusable flex h-9 w-9 items-center justify-center rounded-md text-zinc-300 transition hover:bg-white/[0.08] hover:text-white"
 			title={t('nav.fullscreen')}
 			aria-label={t('nav.fullscreen')}
 		>

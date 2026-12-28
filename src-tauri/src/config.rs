@@ -38,27 +38,6 @@ pub struct JsonFeedEntry {
 fn default_json_feeds() -> Vec<JsonFeedEntry> {
     vec![
         JsonFeedEntry {
-            name: "FC2 JSON — Super Nintendo (fabricioanciaes/fc2json)".into(),
-            url: "https://raw.githubusercontent.com/fabricioanciaes/fc2json/main/snes9x_roms.json"
-                .into(),
-            enabled: true,
-            default_console: Some("snes".into()),
-        },
-        JsonFeedEntry {
-            name: "FC2 JSON — Dreamcast / Flycast (fabricioanciaes/fc2json)".into(),
-            url: "https://raw.githubusercontent.com/fabricioanciaes/fc2json/main/flycast_roms.json"
-                .into(),
-            enabled: true,
-            default_console: Some("dreamcast".into()),
-        },
-        JsonFeedEntry {
-            name: "FC2 JSON — Dreamcast / NullDC (fabricioanciaes/fc2json)".into(),
-            url: "https://raw.githubusercontent.com/fabricioanciaes/fc2json/main/nulldc_roms.json"
-                .into(),
-            enabled: true,
-            default_console: Some("dreamcast".into()),
-        },
-        JsonFeedEntry {
             name: "WebRetro Classics Catalog (gamesforsite/webretro)".into(),
             url: "https://raw.githubusercontent.com/gamesforsite/webretro/main/roms.json".into(),
             enabled: true,
@@ -138,6 +117,18 @@ fn default_emulation_preset() -> String {
     "optimal_hd".into()
 }
 
+fn default_display_mode() -> String {
+    "fit".into()
+}
+
+fn default_video_filter() -> String {
+    "smooth".into()
+}
+
+fn default_volume() -> u8 {
+    85
+}
+
 /// Ajustes individuales opcionales por consola que sobrescriben el perfil general.
 /// Cualquier campo `None` hereda el valor del perfil general seleccionado.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -146,6 +137,10 @@ pub struct ConsoleEmulationOverride {
     pub resolution_scale: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_filter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_layout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,12 +154,21 @@ pub struct ConsoleEmulationOverride {
     pub custom_options: BTreeMap<String, String>,
 }
 
-/// Perfil general de emulación + sobrescrituras individuales por consola.
+/// Perfil general de emulación + ajustes estandarizados de vídeo/audio + sobrescrituras por consola.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EmulationConfig {
-    /// `"optimal_hd"` | `"original"` | `"performance"` | `"ultra"`
+    /// `"optimal_hd"` | `"steam_deck"` | `"original"` | `"performance"` | `"ultra"`
     #[serde(default = "default_emulation_preset")]
     pub preset: String,
+    /// Modo de escalado en ventana/pantalla completa: `"fit"` | `"fill"` | `"integer"`
+    #[serde(default = "default_display_mode")]
+    pub display_mode: String,
+    /// Filtro visual unificado (WASM + Nativo GL): `"smooth"` | `"sharp"` | `"crt"`
+    #[serde(default = "default_video_filter")]
+    pub video_filter: String,
+    /// Volumen maestro de emulación (0–100) compartido entre WASM y Nativo GL
+    #[serde(default = "default_volume")]
+    pub volume: u8,
     #[serde(default)]
     pub per_console: BTreeMap<String, ConsoleEmulationOverride>,
 }
@@ -173,6 +177,9 @@ impl Default for EmulationConfig {
     fn default() -> Self {
         Self {
             preset: default_emulation_preset(),
+            display_mode: default_display_mode(),
+            video_filter: default_video_filter(),
+            volume: default_volume(),
             per_console: BTreeMap::new(),
         }
     }
@@ -354,10 +361,40 @@ impl AppConfig {
             self.downloads.max_concurrent = clamped_conc;
             changed = true;
         }
-        let clamped_retries = self.downloads.max_retries.clamp(1, 5);
+        let clamped_retries = self.downloads.max_retries.clamp(1, 8);
         if self.downloads.max_retries != clamped_retries {
             self.downloads.max_retries = clamped_retries;
             changed = true;
+        }
+        // Migrar y purgar feeds FC2 con códigos crípticos MAME (2020bb, 3ninja, 18wheelr) que duplicaban el catálogo
+        let before_feeds = self.sources.json_feeds.len();
+        self.sources
+            .json_feeds
+            .retain(|f| !f.url.contains("fabricioanciaes/fc2json"));
+        if self.sources.json_feeds.len() != before_feeds {
+            changed = true;
+        }
+        // Migrar y purgar colecciones rotas o problemáticas de Archive.org (selfboot incompletos, apfix, CIA cifrados)
+        const DEPRECATED_COLLECTIONS: &[&str] = &[
+            "DreamcastSelfBoot",
+            "nds_apfix",
+            "3ds-cia-undatted-encrypted",
+            "MySnesRoms",
+        ];
+        for cols in self.sources.archive_org_collections.values_mut() {
+            let before = cols.len();
+            cols.retain(|c| !DEPRECATED_COLLECTIONS.iter().any(|bad| c.eq_ignore_ascii_case(bad)));
+            if cols.len() != before {
+                changed = true;
+            }
+        }
+        let defaults_for_cols = Self::default();
+        for (cid, def_cols) in &defaults_for_cols.sources.archive_org_collections {
+            let entry = self.sources.archive_org_collections.entry(cid.clone()).or_default();
+            if entry.is_empty() {
+                *entry = def_cols.clone();
+                changed = true;
+            }
         }
         let ejs_url = self.general.emulatorjs_data_url.trim();
         let valid_ejs = ejs_url.starts_with("https://")
@@ -404,10 +441,22 @@ impl AppConfig {
             self.general.language = normalized_lang.into();
             changed = true;
         }
-        // Validar perfil de emulación y sobrescrituras por consola
+        // Validar perfil de emulación, opciones de pantalla/filtro/volumen y sobrescrituras por consola
         let valid_presets = ["optimal_hd", "steam_deck", "original", "performance", "ultra"];
         if !valid_presets.contains(&self.emulation.preset.as_str()) {
             self.emulation.preset = default_emulation_preset();
+            changed = true;
+        }
+        if !matches!(self.emulation.display_mode.as_str(), "fit" | "fill" | "integer") {
+            self.emulation.display_mode = default_display_mode();
+            changed = true;
+        }
+        if !matches!(self.emulation.video_filter.as_str(), "smooth" | "sharp" | "crt") {
+            self.emulation.video_filter = default_video_filter();
+            changed = true;
+        }
+        if self.emulation.volume > 100 {
+            self.emulation.volume = 100;
             changed = true;
         }
         for ov in self.emulation.per_console.values_mut() {
@@ -421,6 +470,18 @@ impl AppConfig {
             if let Some(ref ar) = ov.aspect_ratio {
                 if !matches!(ar.as_str(), "4:3" | "16:9") {
                     ov.aspect_ratio = None;
+                    changed = true;
+                }
+            }
+            if let Some(ref dm) = ov.display_mode {
+                if !matches!(dm.as_str(), "fit" | "fill" | "integer") {
+                    ov.display_mode = None;
+                    changed = true;
+                }
+            }
+            if let Some(ref vf) = ov.video_filter {
+                if !matches!(vf.as_str(), "smooth" | "sharp" | "crt") {
+                    ov.video_filter = None;
                     changed = true;
                 }
             }
@@ -451,6 +512,8 @@ impl AppConfig {
         self.emulation.per_console.retain(|_, ov| {
             ov.resolution_scale.is_some()
                 || ov.aspect_ratio.is_some()
+                || ov.display_mode.is_some()
+                || ov.video_filter.is_some()
                 || ov.screen_layout.is_some()
                 || ov.color_correction.is_some()
                 || ov.audio_quality.is_some()
@@ -483,6 +546,14 @@ impl AppConfig {
             .map(|p| p.join("torrents"));
         if let Some(td) = torrents_dir {
             std::fs::create_dir_all(td)?;
+        }
+        if let Some(home) = dirs::home_dir() {
+            let _ = std::fs::create_dir_all(home.join("Games/BIOS"));
+            let _ = std::fs::create_dir_all(home.join("Games/Saves/romvault"));
+            let _ = std::fs::create_dir_all(home.join("Games/States/romvault"));
+            let _ = std::fs::create_dir_all(home.join(".local/share/romvault/cores"));
+            let _ = std::fs::create_dir_all(home.join(".local/share/romvault/ejs-cache"));
+            let _ = std::fs::create_dir_all(home.join(".local/share/romvault/bin"));
         }
         Ok(())
     }

@@ -47,64 +47,73 @@
 	}
 </script>
 
-<div class="mx-auto flex max-w-6xl flex-col gap-8 px-6 pb-12 pt-24 lg:px-10">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<h1 class="text-3xl font-black tracking-tight text-white lg:text-4xl">{t('downloads.title')}</h1>
+<div class="mx-auto flex max-w-6xl flex-col gap-6 px-6 pb-16 pt-24 lg:px-10">
+	<div class="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-5">
+		<h1 class="text-3xl font-bold tracking-tight text-white">{t('downloads.title')}</h1>
 		<div class="flex items-center gap-2">
 			<button
 				type="button"
 				data-bp-focus="true"
 				onclick={clearHistory}
-				class="bp-focusable flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.06] px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-white/15"
+				class="bp-focusable flex items-center gap-2 rounded-md border border-white/[0.1] bg-[#111114] px-3.5 py-2 text-xs font-medium text-zinc-300 transition hover:border-white/25 hover:text-white"
 			>
-				<Icon name="x" size={16} /> {t('downloads.clearHistory')}
+				<Icon name="x" size={14} /> {t('downloads.clearHistory')}
 			</button>
 			<button
 				type="button"
 				data-bp-focus="true"
 				onclick={refreshDownloads}
-				class="bp-focusable flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.06] px-4 py-2.5 text-sm font-semibold text-white hover:bg-white/15"
+				class="bp-focusable flex items-center gap-2 rounded-md border border-white/[0.1] bg-[#111114] px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:border-white/25 hover:text-white"
 			>
-				<Icon name="refresh" size={16} /> {t('downloads.refresh')}
+				<Icon name="refresh" size={14} /> {t('downloads.refresh')}
 			</button>
 		</div>
 	</div>
 
-	<!-- Lista de tareas -->
-	<div class="space-y-4">
+	<!-- Lista limpia de descargas -->
+	<div class="divide-y divide-white/[0.07] overflow-hidden rounded-xl border border-white/[0.08] bg-[#111114]">
 		{#if downloadsState.items.length === 0}
-			<div class="flex flex-col items-center justify-center gap-3 rounded-3xl border border-dashed border-white/10 bg-white/[0.02] py-20 text-center text-slate-400">
-				<Icon name="download" size={36} class="text-slate-600" />
-				<p class="text-base font-semibold text-slate-300">{t('downloads.empty')}</p>
-				<a href="/search" class="rounded-xl bg-[#00d4ff] px-5 py-2.5 text-sm font-bold text-slate-950">
+			<div class="flex flex-col items-center justify-center gap-3 py-20 text-center text-zinc-500">
+				<Icon name="download" size={32} class="text-zinc-600" />
+				<p class="text-sm font-medium text-zinc-300">{t('downloads.empty')}</p>
+				<a href="/search" class="rounded-md bg-white px-5 py-2.5 text-xs font-bold text-black transition hover:bg-zinc-200">
 					{t('downloads.exploreRoms')}
 				</a>
 			</div>
 		{:else}
 			{#each downloadsState.items as task (task.id)}
-				<div class="flex flex-col gap-4 rounded-2xl border border-white/10 bg-[#1a1a32] p-5 sm:flex-row sm:items-center">
-					<div class="h-24 w-18 shrink-0 overflow-hidden rounded-xl bg-[#101022]">
+				<div
+					class="flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:px-5"
+					style="content-visibility: auto; contain-intrinsic-size: auto 110px;"
+				>
+					<div class="relative h-20 w-16 shrink-0 overflow-hidden rounded-md border border-white/[0.06] bg-[#0a0a0d]">
 						{#if resolveMediaSrc(task.boxart_local, task.boxart_url)}
-							<img src={resolveMediaSrc(task.boxart_local, task.boxart_url)} alt={task.title} class="h-full w-full object-cover" />
+							<img
+								src={resolveMediaSrc(task.boxart_local, task.boxart_url)}
+								alt={task.title}
+								loading="lazy"
+								decoding="async"
+								class="h-full w-full object-contain p-1"
+							/>
 						{:else}
-							<div class="flex h-full w-full items-center justify-center text-xs font-black text-[#00d4ff]">
-								{task.console.toUpperCase()}
+							<div class="flex h-full w-full items-center justify-center text-[10px] font-semibold uppercase text-zinc-400">
+								{task.console}
 							</div>
 						{/if}
 					</div>
 
 					<div class="min-w-0 flex-1">
 						<div class="flex flex-wrap items-center justify-between gap-2">
-							<h3 class="truncate text-lg font-extrabold text-white">{task.title}</h3>
-							<span class="rounded-lg bg-white/10 px-2.5 py-0.5 text-xs font-bold uppercase text-[#00d4ff]">
+							<h3 class="truncate text-base font-semibold text-white">{task.title}</h3>
+							<span class="rounded bg-white/[0.07] px-2 py-0.5 text-[11px] font-medium text-zinc-300">
 								{translateDownloadStatus(task.status)}
 							</span>
 						</div>
-						<div class="mt-1 text-xs text-slate-400">
+						<div class="mt-0.5 truncate text-xs text-zinc-500">
 							{task.console.toUpperCase()} · {task.source} · {task.file_name}
 						</div>
 
-						<div class="mt-3 h-2 overflow-hidden rounded-full bg-white/10">
+						<div class="mt-2.5 h-1.5 overflow-hidden rounded-full bg-white/[0.08]">
 							<div
 								class="h-full rounded-full transition-all duration-300 {task.status === 'error'
 									? 'bg-rose-500'
@@ -115,13 +124,13 @@
 							></div>
 						</div>
 
-						<div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums text-slate-300">
+						<div class="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums text-zinc-400">
 							<span>{formatBytes(task.downloaded_bytes)} / {formatBytes(task.total_bytes)} ({task.progress_pct.toFixed(1)}%)</span>
 							<span>
 								{#if task.status === 'downloading'}
 									{formatSpeed(task.speed_bps)} · ETA {formatEta(task.eta_seconds)}
 								{:else if task.error_message}
-									<span class="text-rose-300">{task.error_message}</span>
+									<span class="text-rose-400">{task.error_message}</span>
 								{/if}
 							</span>
 						</div>
@@ -132,7 +141,7 @@
 							<button
 								type="button"
 								onclick={() => doAction(() => api.pauseDownload(task.id))}
-								class="rounded-xl bg-white/10 px-3.5 py-2 text-xs font-bold text-white hover:bg-white/20"
+								class="rounded-md border border-white/[0.12] bg-white/[0.06] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-white/[0.14]"
 							>
 								{t('downloads.pause')}
 							</button>
@@ -141,7 +150,7 @@
 							<button
 								type="button"
 								onclick={() => doAction(() => api.resumeDownload(task.id))}
-								class="rounded-xl bg-[#00d4ff] px-3.5 py-2 text-xs font-bold text-slate-950"
+								class="rounded-md bg-white px-3 py-1.5 text-xs font-bold text-black transition hover:bg-zinc-200"
 							>
 								{t('downloads.resume')}
 							</button>
@@ -150,7 +159,7 @@
 							<button
 								type="button"
 								onclick={() => doAction(() => api.retryDownload(task.id))}
-								class="rounded-xl bg-[#00d4ff] px-3.5 py-2 text-xs font-bold text-slate-950"
+								class="rounded-md bg-white px-3 py-1.5 text-xs font-bold text-black transition hover:bg-zinc-200"
 							>
 								{t('downloads.retry')}
 							</button>
@@ -159,7 +168,7 @@
 							<button
 								type="button"
 								onclick={() => doAction(() => api.cancelDownload(task.id))}
-								class="rounded-xl bg-rose-500/20 px-3.5 py-2 text-xs font-bold text-rose-300"
+								class="rounded-md border border-rose-500/25 bg-rose-500/[0.08] px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20"
 							>
 								{t('downloads.cancel')}
 							</button>
@@ -171,8 +180,8 @@
 	</div>
 
 	<!-- Importar .torrent opcional (plegable) -->
-	<details class="rounded-2xl border border-white/10 bg-[#16162b]/70 p-4">
-		<summary class="cursor-pointer select-none text-xs font-bold text-slate-300">
+	<details class="rounded-xl border border-white/[0.08] bg-[#111114] p-4">
+		<summary class="cursor-pointer select-none text-xs font-semibold text-zinc-400 hover:text-zinc-200">
 			{t('downloads.importTorrentTitle')}
 		</summary>
 		<div class="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -180,13 +189,13 @@
 				type="text"
 				bind:value={torrentPath}
 				placeholder="/path/to/pack.torrent"
-				class="flex-1 rounded-xl border border-white/10 bg-[#0f1022] px-3.5 py-2 text-sm text-white placeholder-slate-500 outline-none focus:border-[#00d4ff]"
+				class="flex-1 rounded-md border border-white/[0.1] bg-[#0b0b0e] px-3.5 py-2 text-sm text-white placeholder-zinc-600 outline-none focus:border-white/35"
 			/>
 			<button
 				type="button"
 				disabled={importing || !torrentPath.trim()}
 				onclick={importTorrent}
-				class="shrink-0 rounded-xl bg-[#00d4ff] px-5 py-2 text-xs font-extrabold text-slate-950 hover:bg-[#38bdf8] disabled:opacity-50"
+				class="shrink-0 rounded-md bg-white px-4 py-2 text-xs font-bold text-black transition hover:bg-zinc-200 disabled:opacity-40"
 			>
 				{importing ? t('downloads.importing') : t('downloads.importTorrentBtn')}
 			</button>

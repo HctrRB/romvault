@@ -230,7 +230,19 @@ impl RomSource for RomsFunSource {
             return Err(anyhow!("RomsFun devolvió HTTP {}", resp.status()));
         }
         let html = resp.text().await?;
-        let parsed = Self::parse_listing_html(c_filter, &html, limit);
+        let mut parsed = Self::parse_listing_html(c_filter, &html, limit * 2);
+        let q_tokens: Vec<String> = q_text
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|s| s.to_lowercase())
+            .filter(|s| s.len() >= 2)
+            .collect();
+        if !q_tokens.is_empty() {
+            parsed.retain(|r| {
+                let hay = format!("{} {} {}", r.clean_title, r.title, r.source_id).to_lowercase();
+                q_tokens.iter().all(|tok| hay.contains(tok))
+            });
+        }
+        parsed.truncate(limit);
         if let Ok(mut guard) = romsfun_cache().write() {
             if guard.len() > 96 {
                 guard.retain(|_, (ts, _)| ts.elapsed() < ROMSFUN_CACHE_TTL);

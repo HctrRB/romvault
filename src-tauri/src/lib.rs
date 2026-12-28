@@ -19,11 +19,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::config::{AppConfig, EmulationConfig};
 use crate::consoles::{all_consoles, ConsoleMeta};
 use crate::db::queries::{
-    clear_local_rom_file, deduplicate_rom_entries, enrich_rom_with_group, get_downloaded_roms,
-    get_downloading_roms, get_favorite_roms, get_game_variants as db_get_game_variants,
-    get_library_stats, get_recent_roms, get_rom_by_id, get_roms_by_console, optimize_database,
-    paginate_rom_entries, prune_missing_local_files, purge_expired_caches, query_roms,
-    query_roms_all, recompute_all_game_keys, sort_rom_entries,
+    clear_local_rom_file, deduplicate_rom_entries, enrich_rom_with_group, get_discs_for_rom,
+    get_downloaded_roms, get_downloading_roms, get_favorite_roms,
+    get_game_variants as db_get_game_variants, get_library_stats, get_recent_roms, get_rom_by_id,
+    get_roms_by_console, optimize_database, paginate_rom_entries, prune_missing_local_files,
+    purge_expired_caches, query_roms, query_roms_all, recompute_all_game_keys, sort_rom_entries,
     toggle_favorite as db_toggle_favorite, upsert_remote_roms_batch,
 };
 use crate::db::Database;
@@ -44,9 +44,9 @@ use crate::metadata::{
     resolve_rom_cover as run_resolve_rom_cover, BoxartRepairResult,
 };
 use crate::models::{
-    DatSyncResult, DetectedEmulator, DownloadTask, HomeShelf, LibraryStats, PagedRomResults,
-    RegionVariant, RomEntry, SaveStateInfo, ScanResult, SearchQuery, SourceHealth,
-    VerificationResult,
+    DatSyncResult, DetectedEmulator, DiscOption, DownloadTask, HomeShelf, ImportLocalResult,
+    LibraryStats, PagedRomResults, RegionVariant, RomEntry, SaveStateInfo, ScanResult,
+    SearchQuery, SourceHealth, VerificationResult,
 };
 use crate::player::bios::{
     install_open_source_bios as run_install_open_source_bios, list_bios_status, BiosInstallResult,
@@ -60,10 +60,11 @@ use crate::player::native_host::{
     stop_native_session, NativeRunArgs, NativeSessionStatus,
 };
 use crate::player::presets::{
-    all_emulation_presets, build_native_options, build_wasm_options, EmulationPresetMeta,
+    all_emulation_presets, build_native_options, build_wasm_options, effective_volume,
+    EmulationPresetMeta,
 };
 use crate::player::{
-    build_player_info_for_rom, ejs_core_for_console_and_file, find_bios_for_console,
+    build_player_info_for_rom_with_config, ejs_core_for_console_and_file, find_bios_for_console,
     has_full_nds_bios, precache_all_wasm_cores, start_player_server, PlayerInfo,
 };
 use crate::sources::archive_org::{new_memory_cache, ArchiveMemoryCache, ArchiveOrgSource};
@@ -76,7 +77,9 @@ use crate::sources::vimm::VimmSource;
 use crate::sources::wowroms::WowRomsSource;
 use crate::sources::RomSource;
 use crate::verify::dat::{import_local_dat, sync_console_dat_with_client};
-use crate::verify::organizer::{scan_local_library, verify_and_organize_rom};
+use crate::verify::organizer::{
+    import_local_roms_with_client, scan_local_library, verify_and_organize_rom,
+};
 
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(180);
 
@@ -909,6 +912,60 @@ async fn get_game_variants(
 }
 
 #[tauri::command]
+async fn get_rom_discs(
+    state: State<'_, AppState>,
+    rom_id: String,
+) -> Result<Vec<DiscOption>, String> {
+    let db = state.db.clone();
+    run_blocking(move || {
+        let bios_dir = dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+            .join("Games/BIOS");
+        let has_ps1_bios = find_bios_for_console(&bios_dir, "ps1").is_some();
+        db.with_conn(|c| get_discs_for_rom(c, &rom_id, has_ps1_bios))
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn enqueue_all_discs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rom_id: String,
+) -> Result<Vec<DownloadTask>, String> {
+    let db = state.db.clone();
+    let dl = state.downloads.clone();
+    let cfg = state.cfg();
+    run_blocking(move || {
+        let bios_dir = dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+            .join("Games/BIOS");
+        let has_ps1_bios = find_bios_for_console(&bios_dir, "ps1").is_some();
+        let discs = db
+            .with_conn(|c| get_discs_for_rom(c, &rom_id, has_ps1_bios))
+            .map_err(|e| e.to_string())?;
+        let playable_ids: Vec<String> = discs
+            .into_iter()
+            .filter(|d| !d.is_bonus && !d.is_downloaded)
+            .map(|d| d.rom_id)
+            .collect();
+        let targets = if playable_ids.is_empty() {
+            vec![rom_id]
+        } else {
+            playable_ids
+        };
+        let mut tasks = Vec::with_capacity(targets.len());
+        for id in targets {
+            let t = dl.enqueue(app.clone(), cfg.clone(), &id).map_err(|e| e.to_string())?;
+            tasks.push(t);
+        }
+        Ok(tasks)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn toggle_favorite(state: State<'_, AppState>, rom_id: String) -> Result<bool, String> {
     let db = state.db.clone();
     run_blocking(move || db.with_conn(|c| db_toggle_favorite(c, &rom_id)).map_err(|e| e.to_string())).await
@@ -1100,6 +1157,25 @@ async fn scan_library(state: State<'_, AppState>) -> Result<ScanResult, String> 
 }
 
 #[tauri::command]
+async fn import_local_roms(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    console_override: Option<String>,
+    copy_to_library: bool,
+) -> Result<ImportLocalResult, String> {
+    import_local_roms_with_client(
+        &state.http_client,
+        &state.db,
+        &state.cfg(),
+        paths,
+        console_override,
+        copy_to_library,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn fetch_rom_metadata(state: State<'_, AppState>, rom_id: String) -> Result<RomEntry, String> {
     enrich_rom_metadata_with_client(&state.http_client, &state.db, &state.cfg(), &rom_id)
         .await
@@ -1257,9 +1333,19 @@ async fn start_native_player(
         .local_path
         .clone()
         .ok_or_else(|| "Descarga la ROM antes de iniciarla".to_string())?;
-    let rom_path = std::path::PathBuf::from(&local_path);
+    let mut rom_path = std::path::PathBuf::from(&local_path);
     if !rom_path.exists() {
         return Err(format!("El archivo ROM no existe en disco: {local_path}"));
+    }
+
+    // Si el juego es multidisco y tiene >= 2 discos en disco, generar/usar su playlist .m3u
+    // para que el núcleo Libretro exponga cambio de disco nativo (RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE)
+    if matches!(rom.console.as_str(), "ps1" | "dreamcast" | "ps2") {
+        if let Ok(Some(m3u)) = crate::verify::organizer::generate_multidisc_m3u(&state.db, &rom.id) {
+            if m3u.exists() {
+                rom_path = m3u;
+            }
+        }
     }
 
     let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
@@ -1299,6 +1385,9 @@ async fn start_native_player(
         states_dir,
         load_state: save_state.filter(|s| !s.is_empty()).map(std::path::PathBuf::from),
         fullscreen: fullscreen.unwrap_or(cfg.general.fullscreen),
+        embedded: true,
+        frame_port: None,
+        volume: effective_volume(&cfg.emulation),
         smoke_frames: None,
         dump_frame: None,
     };
@@ -1317,8 +1406,23 @@ fn stop_native_player() -> Result<String, String> {
 
 #[tauri::command]
 fn native_player_command(command: String) -> Result<String, String> {
-    let allowed = ["SAVE_STATE", "LOAD_STATE", "TOGGLE_FULLSCREEN", "QUIT"];
-    if !allowed.contains(&command.as_str()) {
+    let allowed = [
+        "SAVE_STATE",
+        "LOAD_STATE",
+        "TOGGLE_FULLSCREEN",
+        "QUIT",
+        "DISK_NEXT",
+        "DISK_PREV",
+    ];
+    let valid_vol = command
+        .strip_prefix("VOLUME ")
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .is_some_and(|v| v <= 100);
+    let valid_disk_set = command
+        .strip_prefix("DISK_SET ")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .is_some_and(|v| v < 32);
+    if !allowed.contains(&command.as_str()) && !valid_vol && !valid_disk_set {
         return Err(format!("Comando no permitido: {command}"));
     }
     send_native_command(&command).map_err(|e| e.to_string())
@@ -1455,6 +1559,7 @@ async fn install_open_source_bios(state: State<'_, AppState>) -> Result<BiosInst
 async fn get_player_info(state: State<'_, AppState>, rom_id: String) -> Result<PlayerInfo, String> {
     let db = state.db.clone();
     let port = state.player_port;
+    let emulation = state.cfg().emulation;
     run_blocking(move || {
         let rom = db
             .with_conn(|c| get_rom_by_id(c, &rom_id))
@@ -1473,13 +1578,14 @@ async fn get_player_info(state: State<'_, AppState>, rom_id: String) -> Result<P
         } else {
             find_bios_for_console(&bios_dir, &rom.console).is_some()
         };
-        Ok(build_player_info_for_rom(
+        Ok(build_player_info_for_rom_with_config(
             port,
             &rom.id,
             &rom.console,
             &rom.file_name,
             is_downloaded,
             has_bios,
+            &emulation,
         ))
     })
     .await
@@ -1588,17 +1694,20 @@ pub fn run() {
     let db = Database::open(&db_path).expect("No se pudo abrir la base de datos SQLite de ROMVault");
     let start_fullscreen = cfg.general.fullscreen;
     let http_client = reqwest::Client::builder()
-        .user_agent("ROMVault/0.3 (Linux; CachyOS)")
+        .user_agent("ROMVault/0.4.6 (Linux; Wayland)")
         .connect_timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(12)
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap_or_default();
-    let downloads = DownloadManager::with_client(
+    let download_client = crate::downloads::build_download_http_client();
+    let downloads = DownloadManager::with_clients(
         db.clone(),
+        download_client.clone(),
         http_client.clone(),
         cfg.downloads.max_concurrent,
     );
+    let downloads_for_exit = downloads.clone();
     let archive_cache = new_memory_cache();
     let search_cache: SearchResultCache = Arc::new(RwLock::new(HashMap::new()));
     let preload_status = Arc::new(RwLock::new(PreloadStatus {
@@ -1613,12 +1722,13 @@ pub fn run() {
     let config_arc = Arc::new(RwLock::new(cfg));
     let player_port = tauri::async_runtime::block_on(start_player_server(
         db.clone(),
-        http_client.clone(),
+        download_client.clone(),
         config_arc.clone(),
     ));
 
     let bg_db = db.clone();
     let bg_client = http_client.clone();
+    let bg_dl_client = download_client.clone();
     let bg_archive_cache = archive_cache.clone();
     let bg_preload = preload_status.clone();
 
@@ -1634,6 +1744,7 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .setup(move |app| {
@@ -1717,6 +1828,22 @@ pub fn run() {
                     Ok(())
                 });
 
+                // Zero-setup en equipo limpio: asegurar BIOS open-source legales en segundo plano (no bloquea arranque)
+                if let Some(home) = dirs::home_dir() {
+                    let bios_dir = home.join("Games/BIOS");
+                    let missing_oss_bios = ["openbios.bin", "gba_bios.bin", "gb_bios.bin", "gbc_bios.bin", "bios7.bin", "bios9.bin"]
+                        .iter()
+                        .any(|f| !bios_dir.join(f).exists());
+                    if missing_oss_bios {
+                        let bios_cli = bg_dl_client.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Ok(res) = run_install_open_source_bios(&bios_cli, &bios_dir).await {
+                                tracing::info!("Zero-setup BIOS open-source: {}", res.message);
+                            }
+                        });
+                    }
+                }
+
                 // Paso 1: Precargar índices de portadas Libretro PRIMERO en RAM (instantáneo desde SQLite)
                 emit_status(&PreloadStatus {
                     running: true,
@@ -1796,6 +1923,15 @@ pub fn run() {
             });
             Ok(())
         })
+        .on_window_event(move |_window, event| {
+            if matches!(
+                event,
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+            ) {
+                downloads_for_exit.cancel_all();
+                let _ = stop_native_session();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_consoles,
             get_stats,
@@ -1812,6 +1948,8 @@ pub fn run() {
             get_preload_status,
             get_rom_detail,
             get_game_variants,
+            get_rom_discs,
+            enqueue_all_discs,
             toggle_favorite,
             delete_local_rom,
             enqueue_download,
@@ -1825,6 +1963,7 @@ pub fn run() {
             sync_dats,
             import_dat_file,
             scan_library,
+            import_local_roms,
             fetch_rom_metadata,
             resolve_rom_cover,
             repair_boxarts,

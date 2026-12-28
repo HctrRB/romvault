@@ -43,6 +43,26 @@ pub struct RomEntry {
     pub available_regions: Vec<String>,
     #[serde(default)]
     pub sources_count: usize,
+    #[serde(default)]
+    pub disc_number: Option<u8>,
+    #[serde(default)]
+    pub disc_total: Option<u8>,
+    #[serde(default)]
+    pub disc_count: usize,
+}
+
+/// Opción específica de disco dentro de un juego multidisco (PS1, Dreamcast, PS2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscOption {
+    pub disc_number: u8,
+    pub disc_total: Option<u8>,
+    pub rom_id: String,
+    pub file_name: String,
+    pub file_size: i64,
+    pub is_downloaded: bool,
+    pub local_path: Option<String>,
+    pub is_bonus: bool,
+    pub fastest_source: String,
 }
 
 /// Opción específica de idioma disponible dentro de una variante regional.
@@ -69,6 +89,12 @@ pub struct RegionVariant {
     pub languages: Vec<String>,
     #[serde(default)]
     pub language_options: Vec<LanguageOption>,
+    #[serde(default)]
+    pub discs: Vec<DiscOption>,
+    #[serde(default)]
+    pub disc_count: usize,
+    #[serde(default)]
+    pub m3u_path: Option<String>,
     pub is_downloaded: bool,
     pub dat_verified: bool,
     pub sources_count: usize,
@@ -209,6 +235,20 @@ pub struct ScanResult {
     pub verified: usize,
     pub duplicates: usize,
     pub errors: Vec<String>,
+}
+
+/// Resultado de importación manual de archivos/carpetas de ROMs locales.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImportLocalResult {
+    pub total_candidates: usize,
+    pub imported: usize,
+    pub skipped_existing: usize,
+    pub verified: usize,
+    pub duplicates: usize,
+    pub failed: usize,
+    pub imported_rom_ids: Vec<String>,
+    pub errors: Vec<String>,
+    pub message: String,
 }
 
 /// Save state detectado para una ROM.

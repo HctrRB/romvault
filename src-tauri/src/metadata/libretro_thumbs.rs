@@ -59,6 +59,10 @@ fn region_score(name: &str) -> i32 {
     if low.contains("(rev") || low.contains("(v1.") || low.contains("(v2.") {
         s -= 4;
     }
+    if name.contains('[') {
+        // Evitar enlaces simbólicos de libretro-thumbnails tipo `[GBC][SGB]` que devuelven text/plain en raw.githubusercontent
+        s -= 40;
+    }
     s
 }
 
@@ -114,12 +118,20 @@ pub fn normalize_match_key(raw: &str) -> String {
     let re_disc = RE_DISC.get_or_init(|| {
         Regex::new(r"(?i)\b(?:disc|disk|cd)\s*\d+\b").expect("regex disc válida")
     });
-    let re_prefix_num = RE_PREFIX_NUM.get_or_init(|| Regex::new(r"^\d{4,5}\s*-\s*").expect("regex prefix válida"));
+    let re_prefix_num = RE_PREFIX_NUM.get_or_init(|| {
+        Regex::new(r"(?i)^(?:\d{4,5}\s*-\s*|[234]\s*in\s*1\s*-\s*)").expect("regex prefix válida")
+    });
 
     let mut s = strip_latin_diacritics(raw.rsplit('/').next().unwrap_or(raw));
     s = re_ext.replace(&s, "").to_string();
     s = re_prefix_num.replace(&s, "").to_string();
-    s = s.replace("_apfix", " ");
+    s = s
+        .replace("_apfix", " ")
+        .replace("(EU)", "(Europe)")
+        .replace("(US)", "(USA)")
+        .replace("(JP)", "(Japan)")
+        .replace('\'', "")
+        .replace('’', "");
     // Eliminar paréntesis o corchetes abiertos truncados al final (ej. "007: Tomorrow (Clon", "1080 [E")
     for (open, close) in [('(', ')'), ('[', ']')] {
         if let (Some(open_idx), None) = (s.rfind(open), s.rfind(close)) {
@@ -154,7 +166,120 @@ pub fn normalize_match_key(raw: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
         .collect();
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut tokens: Vec<String> = Vec::new();
+    for raw_tok in cleaned.split_whitespace() {
+        // Unificar posesivos rotos por espacio (`a bug s life` -> `a bugs life`, `conker s` -> `conkers`)
+        if raw_tok == "s" {
+            if let Some(prev) = tokens.last_mut() {
+                if prev.len() >= 2 && prev.chars().all(|c| c.is_ascii_alphabetic()) {
+                    prev.push('s');
+                    continue;
+                }
+            }
+        }
+        let mapped = match raw_tok {
+            "ii" => "2",
+            "iii" => "3",
+            "iv" => "4",
+            "vi" => "6",
+            "vii" => "7",
+            "viii" => "8",
+            "ix" => "9",
+            other => other,
+        };
+        tokens.push(mapped.to_string());
+    }
+    // Quitar sufijos basura de formato al final (`iso`, `rom`, `chd`)
+    while matches!(tokens.last().map(String::as_str), Some("iso" | "rom" | "chd")) && tokens.len() > 1 {
+        tokens.pop();
+    }
+    // Normalizar `55 en 1` -> `55 in 1`
+    for i in 1..tokens.len().saturating_sub(1) {
+        if tokens[i] == "en"
+            && tokens[i - 1].chars().all(|c| c.is_ascii_digit())
+            && tokens[i + 1].chars().all(|c| c.is_ascii_digit())
+        {
+            tokens[i] = "in".to_string();
+        }
+    }
+    // Unificar ediciones multi-idioma de Pokémon (`Version Rouge`, `Versione Rossa`, `Edicion Oro`, `Red Version` -> `pokemon red` / `pokemon gold`)
+    if tokens.first().map(String::as_str) == Some("pokemon") {
+        let mut pk: Vec<String> = Vec::with_capacity(tokens.len());
+        for tok in tokens {
+            match tok.as_str() {
+                "version" | "versione" | "edicion" | "edition" | "ausgabe" => continue,
+                "rouge" | "rossa" | "roja" | "rojo" | "rot" | "rote" => pk.push("red".into()),
+                "bleue" | "blu" | "azul" | "blau" | "blaue" => pk.push("blue".into()),
+                "jaune" | "gialla" | "amarilla" | "amarillo" | "gelb" | "gelbe" => pk.push("yellow".into()),
+                "or" | "oro" | "goldene" => pk.push("gold".into()),
+                "argent" | "argento" | "plata" | "silber" | "silberne" => pk.push("silver".into()),
+                "cristal" | "cristallo" | "kristall" => pk.push("crystal".into()),
+                "rubis" | "rubino" | "rubi" => pk.push("ruby".into()),
+                "saphir" | "zaffiro" | "zafiro" => pk.push("sapphire".into()),
+                "emeraude" | "smeraldo" | "esmeralda" | "smaragd" => pk.push("emerald".into()),
+                "diamant" | "diamante" => pk.push("diamond".into()),
+                "perle" | "perla" => pk.push("pearl".into()),
+                "platine" | "platino" | "platin" => pk.push("platinum".into()),
+                "noir" | "nero" | "negra" | "schwarze" => pk.push("black".into()),
+                "blanc" | "bianco" | "blanca" | "weisse" => pk.push("white".into()),
+                _ => pk.push(tok),
+            }
+        }
+        tokens = pk;
+    }
+    tokens.join(" ")
+}
+
+/// Detecta si un título 3DS corresponde a un juego de Virtual Console (GB/GBC/GBA/SNES)
+/// para buscar también su portada oficial en el índice de la consola original.
+pub fn detect_vc_original_console(file_name: &str) -> Option<&'static str> {
+    let low = file_name.to_lowercase();
+    if !low.contains("virtual console") {
+        return None;
+    }
+    if low.contains("(gbc)") {
+        Some("gbc")
+    } else if low.contains("(gb)") {
+        Some("gb")
+    } else if low.contains("(gba)") {
+        Some("gba")
+    } else if low.contains("(snes)") {
+        Some("snes")
+    } else {
+        None
+    }
+}
+
+/// Comprueba `Named_Titles` y `Named_Snaps` en `libretro-thumbnails` como respaldo cuando falta `Named_Boxarts`.
+pub async fn find_libretro_title_or_snap_fallback(
+    client: &Client,
+    console: &str,
+    file_name: &str,
+    clean_title: &str,
+) -> Option<String> {
+    let meta = get_console(console)?;
+    let base = format!(
+        "https://raw.githubusercontent.com/libretro-thumbnails/{}/master",
+        meta.libretro_repo
+    );
+    let mut stems = vec![normalize_static_stem(file_name, clean_title)];
+    for suf in ["(USA)", "(Europe)", "(Japan)", "(World)"] {
+        let s = format!("{clean_title} {suf}");
+        if !stems.contains(&s) {
+            stems.push(s);
+        }
+    }
+    for folder in ["Named_Titles", "Named_Snaps"] {
+        for stem in &stems {
+            let sanitized = sanitize_libretro_name(stem);
+            let encoded = urlencoding::encode(&sanitized);
+            let url = format!("{base}/{folder}/{encoded}.png");
+            if crate::metadata::gametdb::verify_image_url_head(client, &url).await {
+                return Some(url);
+            }
+        }
+    }
+    None
 }
 
 fn sorted_tokens_key(tokens: &[String]) -> String {

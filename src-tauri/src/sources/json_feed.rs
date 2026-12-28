@@ -491,7 +491,14 @@ impl JsonFeedSource {
             if looks_like_fc2 {
                 for (key, val) in obj {
                     let key_low = key.to_lowercase();
-                    if key_low.contains("_bios") || key_low.starts_with("save_") {
+                    // Filtrar BIOS, saves y romsets arcade/NAOMI crípticos de FightCade (`*_chd`, `flycast_dc_*`, `nulldc_*`)
+                    if key_low.contains("_bios")
+                        || key_low.starts_with("save_")
+                        || key_low.ends_with("_chd")
+                        || key_low == "chd"
+                        || key_low.starts_with("flycast_dc_")
+                        || key_low.starts_with("dc_")
+                    {
                         continue;
                     }
                     let Some(dl_url) = val.get("download").and_then(|v| v.as_str()) else {
@@ -563,6 +570,12 @@ impl JsonFeedSource {
 
         // 5. Formato RomGoGetter Groups JSON: { "NDS Decrypted Archive": "https://archive.org/download/{id}\n..." }
         if let Some(obj) = json.as_object() {
+            const DEPRECATED_IA: &[&str] = &[
+                "DreamcastSelfBoot",
+                "nds_apfix",
+                "3ds-cia-undatted-encrypted",
+                "MySnesRoms",
+            ];
             let mut seen_ia = HashSet::new();
             for (group_name, val) in obj {
                 let Some(text) = val.as_str() else {
@@ -575,7 +588,10 @@ impl JsonFeedSource {
                     let u = line.trim();
                     if let Some(rest) = u.strip_prefix("https://archive.org/download/") {
                         let ident = rest.split('/').next().unwrap_or("").trim();
-                        if !ident.is_empty() && seen_ia.insert((console.clone(), ident.to_string())) {
+                        if !ident.is_empty()
+                            && !DEPRECATED_IA.iter().any(|bad| ident.eq_ignore_ascii_case(bad))
+                            && seen_ia.insert((console.clone(), ident.to_string()))
+                        {
                             ia_collections.push((console.clone(), ident.to_string()));
                         }
                     }

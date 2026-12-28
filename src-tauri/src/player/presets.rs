@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::config::{ConsoleEmulationOverride, EmulationConfig};
 use crate::player::cores::has_dc_bios;
+use crate::player::find_retail_ps1_bios;
 
 /// Metadatos descriptivos de un perfil general de emulación para mostrar en Ajustes.
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +147,48 @@ fn effective_layout<'a>(preset: &str, ov: Option<&'a ConsoleEmulationOverride>) 
     }
 }
 
+pub fn effective_display_mode(console: &str, cfg: &EmulationConfig) -> String {
+    let raw = cfg
+        .per_console
+        .get(console)
+        .and_then(|o| o.display_mode.as_deref())
+        .unwrap_or(cfg.display_mode.as_str());
+    match raw {
+        "fill" => "fill".to_string(),
+        "integer" => "integer".to_string(),
+        _ => "fit".to_string(),
+    }
+}
+
+pub fn effective_video_filter(console: &str, cfg: &EmulationConfig) -> String {
+    if let Some(f) = cfg
+        .per_console
+        .get(console)
+        .and_then(|o| o.video_filter.as_deref())
+    {
+        return match f {
+            "sharp" => "sharp".to_string(),
+            "crt" => "crt".to_string(),
+            _ => "smooth".to_string(),
+        };
+    }
+    match cfg.video_filter.as_str() {
+        "sharp" => "sharp".to_string(),
+        "crt" => "crt".to_string(),
+        _ => {
+            if cfg.preset == "original" && matches!(console, "snes" | "gba" | "gb" | "gbc" | "ds") {
+                "sharp".to_string()
+            } else {
+                "smooth".to_string()
+            }
+        }
+    }
+}
+
+pub fn effective_volume(cfg: &EmulationConfig) -> u8 {
+    cfg.volume.min(100)
+}
+
 /// Genera las opciones verificadas (claves reales de cada core WASM) combinando el perfil general
 /// con las sobrescrituras individuales de la consola.
 pub fn build_wasm_options(console: &str, core: &str, cfg: &EmulationConfig) -> BTreeMap<String, String> {
@@ -157,11 +200,16 @@ pub fn build_wasm_options(console: &str, core: &str, cfg: &EmulationConfig) -> B
     let aspect = effective_aspect(ov);
     let lang = effective_language(ov);
     let layout = effective_layout(preset, ov);
+    let video_filter = effective_video_filter(console, cfg);
 
     let mut map = BTreeMap::new();
     let mut set = |k: &str, v: &str| {
         map.insert(k.to_string(), v.to_string());
     };
+
+    if video_filter == "crt" {
+        set("shader", "crt-easymode.glslp");
+    }
 
     match core {
         "snes9x" => {
@@ -249,6 +297,8 @@ pub fn build_wasm_options(console: &str, core: &str, cfg: &EmulationConfig) -> B
         "pcsx_rearmed" => {
             set("pcsx_rearmed_drc", "disabled");
             set("pcsx_rearmed_bios", "HLE");
+            set("pcsx_rearmed_memcard1", "libretro");
+            set("pcsx_rearmed_memcard2", "shared");
             set("pcsx_rearmed_dithering", if preset == "original" { "enabled" } else { "disabled" });
             set("pcsx_rearmed_spu_interpolation", if audio_high { "gaussian" } else { "simple" });
             set("pcsx_rearmed_spu_reverb", "enabled");
@@ -293,7 +343,7 @@ pub fn build_wasm_options_json(console: &str, core: &str, cfg: &EmulationConfig)
 }
 
 /// Genera las opciones reales verificadas contra los `.so` nativos de Libretro
-/// (`flycast`, `azahar`/`citra`, `play`, `pcsx2`, `pcsx_rearmed`, `swanstation`).
+/// (`flycast`, `azahar`, `citra`, `play`, `pcsx2`, `pcsx_rearmed`, `swanstation`).
 pub fn build_native_options(
     console: &str,
     core_id: &str,
@@ -345,75 +395,102 @@ pub fn build_native_options(
             set("reicast_enable_dsp", if audio_high { "enabled" } else { "disabled" });
             set("reicast_threaded_rendering", "enabled");
             set("reicast_widescreen_hack", if aspect == "16:9" { "enabled" } else { "disabled" });
-            set("reicast_widescreen_cheats", "disabled");
+            set("reicast_widescreen_cheats", if aspect == "16:9" { "enabled" } else { "disabled" });
+            set("reicast_device_port1_slot1", "VMU");
+            set("reicast_device_port1_slot2", "Purupuru");
             set("reicast_per_content_vmus", "VMU A1");
-            set("reicast_boot_to_bios", "disabled");
         }
-        "azahar" | "citra" => {
-            // Azahar y Citra usan prefijo `citra_*` (verificado por ABI SET_CORE_OPTIONS_V2)
+        "azahar" => {
+            // Claves y valores exactos verificados contra `azahar_libretro.so` (SET_CORE_OPTIONS_V2)
             let azahar_layout = match layout {
                 "default" => "default",
                 "side_by_side" => "side_by_side",
                 _ => "large_screen",
             };
             let res_str = scale.to_string(); // "1", "2", "3"
-            set("citra_use_cpu_jit", "enabled");
             set("citra_use_fastinterp", "enabled");
-            set("citra_is_new_3ds", "New 3DS");
-            set("citra_region_value", "Auto");
             set("citra_language_value", if lang == "Auto" { "Spanish" } else { lang });
-            set("citra_language", if lang == "Auto" { "Spanish" } else { lang });
             set("citra_audio_emulation", "hle");
-            set("citra_graphics_api", "OpenGL");
             set("citra_use_hw_shader", "enabled");
             set("citra_use_shader_jit", "enabled");
             set("citra_shaders_accurate_mul", if preset == "performance" { "disabled" } else { "enabled" });
             set("citra_use_disk_shader_cache", "enabled");
             set("citra_resolution_factor", &res_str);
             set("citra_layout_option", azahar_layout);
-            set("citra_large_screen_proportion", "4.00");
             set("citra_enable_mouse_touchscreen", "enabled");
+            set("citra_enable_touch_touchscreen", "enabled");
+        }
+        "citra" => {
+            // Claves y valores exactos verificados contra `citra_libretro.so` (SET_VARIABLES)
+            let citra_res = match scale {
+                1 => "1x (Native)",
+                3 => "3x",
+                _ => "2x",
+            };
+            let citra_layout = match layout {
+                "default" => "Default Top-Bottom Screen",
+                "side_by_side" => "Side by Side",
+                _ => "Large Screen, Small Screen",
+            };
+            set("citra_use_hw_shaders", "enabled");
+            set("citra_use_shader_jit", "enabled");
+            set("citra_use_hw_shader_cache", "enabled");
+            set("citra_use_acc_geo_shaders", if preset == "performance" { "disabled" } else { "enabled" });
+            set("citra_resolution_factor", citra_res);
+            set("citra_layout_option", citra_layout);
             set("citra_mouse_touchscreen", "enabled");
-            set("citra_use_virtual_sd", "enabled");
+            set("citra_touch_touchscreen", "enabled");
+            set("citra_language", if lang == "Auto" { "Spanish" } else { lang });
         }
         "play" => {
-            // Claves exactas verificadas en `play_libretro.so`: play_res_multi, play_bilinear_filtering
+            // Claves exactas verificadas en `play_libretro.so`
             let res_str = scale.to_string(); // "1", "2", "3"
             set("play_res_multi", &res_str);
             set("play_bilinear_filtering", if preset == "original" { "disabled" } else { "enabled" });
         }
         "pcsx2" => {
-            let res_str = scale.to_string();
-            let aniso = match preset {
-                "ultra" => "16",
-                "steam_deck" => "4",
-                "performance" | "original" => "0",
-                _ => "8",
+            // Claves y valores exactos verificados contra `pcsx2_libretro.so` (SET_VARIABLES)
+            let res_str = match scale {
+                1 => "1x (Native)",
+                3 => "4x",
+                _ => "2x",
             };
-            let blend = if preset == "ultra" { "2" } else { "1" };
+            let aniso = match preset {
+                "ultra" => "16x",
+                "steam_deck" => "4x",
+                "performance" | "original" => "disabled",
+                _ => "8x",
+            };
+            let blend = match preset {
+                "ultra" => "High",
+                "performance" => "Minimum",
+                _ => "Basic",
+            };
             let ps2_widescreen = match ov.and_then(|o| o.aspect_ratio.as_deref()) {
-                Some("16:9") => "enabled",
+                Some("16:9") => "enabled (16:9)",
                 Some("4:3") => "disabled",
-                _ if preset == "steam_deck" => "enabled",
+                _ if preset == "steam_deck" => "enabled (16:10)",
                 _ => "disabled",
             };
             set("pcsx2_renderer", "OpenGL");
-            set("pcsx2_upscale_multiplier", &res_str);
+            set("pcsx2_upscale_multiplier", res_str);
             set("pcsx2_blending_accuracy", blend);
             set("pcsx2_anisotropic_filtering", aniso);
-            set("pcsx2_deinterlace_mode", "7");
-            set("pcsx2_mtvu", "enabled");
-            set("pcsx2_instant_vu1", "enabled");
-            set("pcsx2_fastmem", "enabled");
+            set("pcsx2_deinterlace_mode", "Automatic");
+            set("pcsx2_dithering", if preset == "original" { "Unscaled" } else { "disabled" });
             set("pcsx2_fastboot", "enabled");
             set("pcsx2_fastcdvd", "disabled");
             set("pcsx2_pcrtc_antiblur", if preset == "original" { "disabled" } else { "enabled" });
             set("pcsx2_widescreen_hint", ps2_widescreen);
-            set("pcsx2_bios", "Auto");
+            set("pcsx2_shared_memory_cards", "enabled");
+            set("pcsx2_hle_emulation", "disabled");
         }
         "pcsx_rearmed" => {
-            // En x86_64 nativo Lightrec JIT + NEON/2x enhancement funcionan a 60 FPS
-            set("pcsx_rearmed_bios", "HLE");
+            // Claves y valores exactos verificados contra `pcsx_rearmed_libretro.so`
+            let has_retail = find_retail_ps1_bios(bios_dir).is_some();
+            set("pcsx_rearmed_bios", if has_retail { "auto" } else { "HLE" });
+            set("pcsx_rearmed_memcard1", "libretro");
+            set("pcsx_rearmed_memcard2", "shared");
             set("pcsx_rearmed_drc", "enabled");
             set("pcsx_rearmed_neon_enhancement_enable", if scale >= 2 { "enabled" } else { "disabled" });
             set("pcsx_rearmed_neon_enhancement_no_main", "disabled");
@@ -422,16 +499,22 @@ pub fn build_native_options(
             set("pcsx_rearmed_spu_interpolation", if audio_high { "gaussian" } else { "simple" });
             set("pcsx_rearmed_spu_reverb", "enabled");
             set("pcsx_rearmed_cd_readahead", "12");
-            set("pcsx_rearmed_pad1type", "analog");
             set("pcsx_rearmed_vibration", "enabled");
         }
         "swanstation" => {
+            // Claves y valores exactos verificados contra `swanstation_libretro.so`
+            let has_retail = find_retail_ps1_bios(bios_dir).is_some();
             let res_str = scale.to_string();
             set("swanstation_GPU_Renderer", "OpenGL");
             set("swanstation_GPU_ResolutionScale", &res_str);
             set("swanstation_GPU_PGXPEnable", if preset == "original" { "false" } else { "true" });
+            set("swanstation_GPU_PGXPTextureCorrection", if preset == "original" { "false" } else { "true" });
             set("swanstation_GPU_TrueColor", if preset == "original" { "false" } else { "true" });
-            set("swanstation_BIOS_PatchFastBoot", "true");
+            set("swanstation_Display_AspectRatio", if aspect == "16:9" { "16:9" } else { "4:3" });
+            set("swanstation_GPU_WidescreenHack", if aspect == "16:9" { "true" } else { "false" });
+            set("swanstation_MemoryCards_Card1Type", "Libretro");
+            // PatchFastBoot solo es seguro con BIOS retail Sony; con OpenBIOS colgaría el arranque
+            set("swanstation_BIOS_PatchFastBoot", if has_retail { "true" } else { "false" });
         }
         _ => {}
     }
@@ -457,7 +540,7 @@ mod tests {
         for preset_id in ["optimal_hd", "steam_deck", "original", "performance", "ultra"] {
             let cfg = EmulationConfig {
                 preset: preset_id.into(),
-                per_console: BTreeMap::new(),
+                ..Default::default()
             };
             let az = build_native_options("3ds", "azahar", dir.path(), &cfg);
             assert!(az.contains_key("citra_resolution_factor"));
@@ -465,8 +548,14 @@ mod tests {
             assert!(az.contains_key("citra_enable_mouse_touchscreen"));
             assert_eq!(az.get("citra_language_value").map(String::as_str), Some("Spanish"));
 
+            let ci = build_native_options("3ds", "citra", dir.path(), &cfg);
+            assert!(ci.get("citra_resolution_factor").unwrap().contains('x'));
+            assert!(ci.contains_key("citra_use_hw_shaders"));
+            assert_eq!(ci.get("citra_language").map(String::as_str), Some("Spanish"));
+
             let dc = build_native_options("dreamcast", "flycast", dir.path(), &cfg);
             assert_eq!(dc.get("reicast_hle_bios").map(String::as_str), Some("enabled"));
+            assert_eq!(dc.get("reicast_device_port1_slot1").map(String::as_str), Some("VMU"));
             assert_eq!(dc.get("reicast_per_content_vmus").map(String::as_str), Some("VMU A1"));
 
             let ps2 = build_native_options("ps2", "play", dir.path(), &cfg);
@@ -480,20 +569,23 @@ mod tests {
             let ds = build_wasm_options("ds", "desmume", &cfg);
             assert_eq!(ds.get("desmume_firmware_language").map(String::as_str), Some("Spanish"));
             assert!(!ds.contains_key("desmume_pointer_mouse"));
+
+            let ss = build_native_options("ps1", "swanstation", dir.path(), &cfg);
+            assert_eq!(ss.get("swanstation_BIOS_PatchFastBoot").map(String::as_str), Some("false"));
         }
 
         // Comprobación específica del perfil dedicado Steam Deck (800p / RDNA 2)
         let deck_cfg = EmulationConfig {
             preset: "steam_deck".into(),
-            per_console: BTreeMap::new(),
+            ..Default::default()
         };
         let deck_dc = build_native_options("dreamcast", "flycast", dir.path(), &deck_cfg);
         assert_eq!(deck_dc.get("reicast_internal_resolution").map(String::as_str), Some("1280x960"));
         assert_eq!(deck_dc.get("reicast_anisotropic_filtering").map(String::as_str), Some("4"));
         let deck_ps2 = build_native_options("ps2", "pcsx2", dir.path(), &deck_cfg);
-        assert_eq!(deck_ps2.get("pcsx2_upscale_multiplier").map(String::as_str), Some("2"));
-        assert_eq!(deck_ps2.get("pcsx2_anisotropic_filtering").map(String::as_str), Some("4"));
-        assert_eq!(deck_ps2.get("pcsx2_widescreen_hint").map(String::as_str), Some("enabled"));
+        assert_eq!(deck_ps2.get("pcsx2_upscale_multiplier").map(String::as_str), Some("2x"));
+        assert_eq!(deck_ps2.get("pcsx2_anisotropic_filtering").map(String::as_str), Some("4x"));
+        assert_eq!(deck_ps2.get("pcsx2_widescreen_hint").map(String::as_str), Some("enabled (16:10)"));
         let deck_3ds = build_native_options("3ds", "azahar", dir.path(), &deck_cfg);
         assert_eq!(deck_3ds.get("citra_resolution_factor").map(String::as_str), Some("2"));
         assert_eq!(deck_3ds.get("citra_layout_option").map(String::as_str), Some("large_screen"));
@@ -504,12 +596,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = EmulationConfig {
             preset: "performance".into(),
-            per_console: BTreeMap::new(),
+            ..Default::default()
         };
         let mut ov = ConsoleEmulationOverride {
             resolution_scale: Some(3),
             screen_layout: Some("side_by_side".into()),
             language: Some("English".into()),
+            display_mode: Some("fill".into()),
+            video_filter: Some("crt".into()),
             ..Default::default()
         };
         ov.custom_options.insert("citra_texture_filter".into(), "xBRZ".into());
@@ -520,5 +614,8 @@ mod tests {
         assert_eq!(az.get("citra_layout_option").map(String::as_str), Some("side_by_side"));
         assert_eq!(az.get("citra_language_value").map(String::as_str), Some("English"));
         assert_eq!(az.get("citra_texture_filter").map(String::as_str), Some("xBRZ"));
+        assert_eq!(effective_display_mode("3ds", &cfg), "fill");
+        assert_eq!(effective_video_filter("3ds", &cfg), "crt");
+        assert_eq!(effective_display_mode("snes", &cfg), "fit");
     }
 }

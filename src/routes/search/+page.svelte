@@ -115,7 +115,6 @@
 			page_size: PAGE_SIZE
 		};
 
-		// 1. Resultados locales + RAM precargada al instante (<10 ms)
 		let localTotal = 0;
 		try {
 			const localRes = await api.searchLocalRomsPaged(cleanQuery);
@@ -130,7 +129,6 @@
 			console.warn('Error en búsqueda local:', e);
 		}
 
-		// 2. Consultar fuentes remotas en paralelo solo cuando corresponde (no al cambiar de página en catálogo local)
 		const shouldQueryRemote =
 			!cleanQuery.only_local &&
 			!cleanQuery.only_favorites &&
@@ -206,21 +204,22 @@
 	});
 </script>
 
-<div class="mx-auto flex max-w-[1800px] flex-col gap-7 px-6 pb-16 pt-24 lg:px-10">
+<div class="mx-auto flex max-w-[1800px] flex-col gap-6 px-6 pb-16 pt-24 lg:px-10">
 	<div class="flex flex-wrap items-center justify-between gap-4">
 		<div class="flex items-center gap-3">
-			<h1 class="text-3xl font-black tracking-tight text-white lg:text-4xl">{t('search.title')}</h1>
+			<h1 class="text-3xl font-bold tracking-tight text-white">{t('search.title')}</h1>
 			{#if preload?.running}
-				<span class="rounded-full border border-[#00d4ff]/35 bg-[#00d4ff]/15 px-3 py-1 text-[11px] font-bold text-[#00d4ff]">
+				<span class="rounded-md border border-white/15 bg-[#141418] px-2.5 py-1 text-[11px] font-medium text-zinc-300">
 					{t('search.preloading')}
 				</span>
 			{/if}
 		</div>
 		<button
 			type="button"
+			data-bp-focus="true"
 			disabled={loadingRemote}
 			onclick={() => runSearch(query, true, true)}
-			class="rounded-xl border border-white/10 bg-[#151728] px-4 py-2 text-xs font-bold text-slate-200 hover:border-[#00d4ff]/50 hover:text-white disabled:opacity-50"
+			class="bp-focusable rounded-lg border border-white/[0.1] bg-[#111114] px-4 py-2 text-xs font-semibold text-zinc-200 transition hover:border-white/25 hover:text-white disabled:opacity-50"
 		>
 			{loadingRemote ? t('search.updatingOnline') : t('search.refreshOnline')}
 		</button>
@@ -236,17 +235,17 @@
 	/>
 
 	<!-- Barra superior de contador + paginación rápida -->
-	<div class="flex flex-wrap items-center justify-between gap-3 text-sm text-slate-400">
+	<div class="flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-400">
 		<span>
 			{#if loading}
 				{t('search.querying')}
 			{:else if hasSearched}
-				<strong class="text-white">{t('search.showingRange', { from: rangeFrom, to: rangeTo, total: totalResults })}</strong>
+				<strong class="font-semibold text-zinc-100">{t('search.showingRange', { from: rangeFrom, to: rangeTo, total: totalResults })}</strong>
 				{#if totalPages > 1}
-					<span class="ml-2 text-xs text-slate-400">· {t('search.pageOf', { page: currentPage, pages: totalPages })}</span>
+					<span class="ml-2 text-zinc-500">· {t('search.pageOf', { page: currentPage, pages: totalPages })}</span>
 				{/if}
 				{#if loadingRemote}
-					<span class="ml-2 text-xs font-semibold text-[#00d4ff]">{t('search.updatingSuffix')}</span>
+					<span class="ml-2 font-medium text-[#00d4ff]">{t('search.updatingSuffix')}</span>
 				{/if}
 			{/if}
 		</span>
@@ -257,17 +256,17 @@
 					type="button"
 					disabled={currentPage <= 1}
 					onclick={() => goToPage(currentPage - 1)}
-					class="flex items-center gap-1 rounded-xl border border-white/10 bg-[#151728] px-3 py-1.5 text-xs font-bold text-slate-200 hover:border-[#00d4ff]/50 hover:text-white disabled:opacity-40"
+					class="flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#111114] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-white/25 hover:text-white disabled:opacity-40"
 				>
 					<Icon name="chevron-left" size={14} />
 					<span>{t('search.prevPage')}</span>
 				</button>
-				<span class="px-2 text-xs font-bold text-slate-300">{currentPage} / {totalPages}</span>
+				<span class="px-2 text-xs font-medium tabular-nums text-zinc-400">{currentPage} / {totalPages}</span>
 				<button
 					type="button"
 					disabled={currentPage >= totalPages}
 					onclick={() => goToPage(currentPage + 1)}
-					class="flex items-center gap-1 rounded-xl border border-white/10 bg-[#151728] px-3 py-1.5 text-xs font-bold text-slate-200 hover:border-[#00d4ff]/50 hover:text-white disabled:opacity-40"
+					class="flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#111114] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-white/25 hover:text-white disabled:opacity-40"
 				>
 					<span>{t('search.nextPage')}</span>
 					<Icon name="chevron-right" size={14} />
@@ -277,18 +276,18 @@
 	</div>
 
 	{#if loading}
-		<div class="grid grid-cols-1 justify-items-center gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-			{#each Array(10) as _}
+		<div class="-my-3 grid grid-cols-1 justify-items-center gap-5 px-2 py-6 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
+			{#each Array(12) as _}
 				<SkeletonCard />
 			{/each}
 		</div>
 	{:else if results.length === 0}
-		<div class="flex flex-col items-center justify-center gap-2 rounded-3xl border border-dashed border-white/10 bg-white/[0.02] py-20 text-center">
-			<p class="text-lg font-bold text-slate-200">{t('search.noResults')}</p>
-			<p class="text-sm text-slate-400">{t('search.noResultsHint')}</p>
+		<div class="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-white/[0.1] bg-[#0b0b0e] py-20 text-center">
+			<p class="text-base font-semibold text-zinc-200">{t('search.noResults')}</p>
+			<p class="text-sm text-zinc-500">{t('search.noResultsHint')}</p>
 		</div>
 	{:else}
-		<div class="grid grid-cols-1 justify-items-center gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+		<div class="-my-3 grid grid-cols-1 justify-items-center gap-5 px-2 py-6 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
 			{#each results as rom (rom.id)}
 				<Card {rom} onclick={openRom} />
 			{/each}
@@ -296,29 +295,29 @@
 
 		<!-- Paginación completa inferior -->
 		{#if totalPages > 1}
-			<nav class="mt-4 flex flex-wrap items-center justify-center gap-2">
+			<nav class="mt-4 flex flex-wrap items-center justify-center gap-1.5">
 				<button
 					type="button"
 					data-bp-focus="true"
 					disabled={currentPage <= 1}
 					onclick={() => goToPage(currentPage - 1)}
-					class="bp-focusable flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#151728] px-4 py-2 text-xs font-bold text-slate-200 hover:border-[#00d4ff]/50 hover:text-white disabled:opacity-40"
+					class="bp-focusable flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#111114] px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:border-white/25 hover:text-white disabled:opacity-40"
 				>
-					<Icon name="chevron-left" size={15} />
+					<Icon name="chevron-left" size={14} />
 					<span>{t('search.prevPage')}</span>
 				</button>
 
 				{#each pageNumbers as item}
 					{#if item === 'dots'}
-						<span class="px-2 text-xs font-bold text-slate-500">…</span>
+						<span class="px-2 text-xs font-medium text-zinc-600">…</span>
 					{:else}
 						<button
 							type="button"
 							data-bp-focus="true"
 							onclick={() => goToPage(item)}
-							class="bp-focusable min-w-9 rounded-xl border px-3 py-2 text-xs font-extrabold transition {item === currentPage
-								? 'border-[#00d4ff] bg-[#00d4ff] text-slate-950 shadow-lg shadow-[#00d4ff]/25'
-								: 'border-white/10 bg-[#151728] text-slate-200 hover:border-[#00d4ff]/50 hover:text-white'}"
+							class="bp-focusable min-w-9 rounded-md border px-3 py-2 text-xs font-semibold tabular-nums transition {item === currentPage
+								? 'border-white bg-white text-black'
+								: 'border-white/[0.1] bg-[#111114] text-zinc-300 hover:border-white/25 hover:text-white'}"
 						>
 							{item}
 						</button>
@@ -330,10 +329,10 @@
 					data-bp-focus="true"
 					disabled={currentPage >= totalPages}
 					onclick={() => goToPage(currentPage + 1)}
-					class="bp-focusable flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#151728] px-4 py-2 text-xs font-bold text-slate-200 hover:border-[#00d4ff]/50 hover:text-white disabled:opacity-40"
+					class="bp-focusable flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#111114] px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:border-white/25 hover:text-white disabled:opacity-40"
 				>
 					<span>{t('search.nextPage')}</span>
-					<Icon name="chevron-right" size={15} />
+					<Icon name="chevron-right" size={14} />
 				</button>
 			</nav>
 		{/if}

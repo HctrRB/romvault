@@ -42,10 +42,10 @@
 	}
 </script>
 
-<form onsubmit={submit} class="flex flex-col gap-4 rounded-3xl border border-white/10 bg-[#141628] p-5 shadow-xl">
-	<div class="relative flex flex-col gap-3 sm:flex-row">
+<form onsubmit={submit} class="flex flex-col gap-3.5 rounded-xl border border-white/[0.08] bg-[#111114] p-4">
+	<div class="relative flex flex-col gap-2.5 sm:flex-row">
 		<div class="relative flex-1">
-			<Icon name="search" size={20} class="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" />
+			<Icon name="search" size={18} class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-500" />
 			<input
 				type="text"
 				bind:value={query.text}
@@ -53,18 +53,18 @@
 				onfocus={() => (showSuggestions = true)}
 				onblur={() => setTimeout(() => (showSuggestions = false), 180)}
 				placeholder={t('search.placeholder')}
-				class="w-full rounded-2xl border border-white/10 bg-[#0f1022] py-3.5 pl-12 pr-4 text-base text-white placeholder-slate-500 outline-none transition focus:border-[#00d4ff] focus:ring-2 focus:ring-[#00d4ff]/25"
+				class="w-full rounded-lg border border-white/[0.1] bg-[#0b0b0e] py-3 pl-11 pr-4 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-white/35"
 			/>
 
 			{#if showSuggestions && suggestions.length > 0 && query.text.trim().length > 0}
-				<div class="absolute inset-x-0 top-[calc(100%+6px)] z-30 max-h-60 overflow-y-auto rounded-2xl border border-white/10 bg-[#141428] p-1.5 shadow-2xl">
+				<div class="absolute inset-x-0 top-[calc(100%+6px)] z-30 max-h-60 overflow-y-auto rounded-lg border border-white/[0.1] bg-[#141418] p-1 shadow-2xl">
 					{#each suggestions as s}
 						<button
 							type="button"
 							onmousedown={() => pickSuggestion(s)}
-							class="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-sm text-slate-200 transition hover:bg-[#00d4ff]/15 hover:text-[#00d4ff]"
+							class="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm text-zinc-200 transition hover:bg-white/[0.08] hover:text-white"
 						>
-							<Icon name="search" size={14} class="text-slate-500" />
+							<Icon name="search" size={13} class="text-zinc-500" />
 							<span class="truncate">{s}</span>
 						</button>
 					{/each}
@@ -76,18 +76,18 @@
 			type="submit"
 			data-bp-focus="true"
 			disabled={loading}
-			class="bp-focusable flex items-center justify-center gap-2 rounded-2xl bg-[#00d4ff] px-7 py-3.5 text-base font-extrabold text-slate-950 shadow-lg shadow-[#00d4ff]/25 transition hover:bg-[#38bdf8] disabled:opacity-60"
+			class="bp-focusable flex items-center justify-center gap-2 rounded-lg bg-white px-6 py-3 text-sm font-bold text-black transition hover:bg-zinc-200 disabled:opacity-50"
 		>
-			<Icon name="search" size={19} />
+			<Icon name="search" size={16} />
 			<span>{loading ? t('search.searching') : t('search.button')}</span>
 		</button>
 	</div>
 
-	<div class="grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-7">
+	<div class="grid grid-cols-2 gap-2.5 md:grid-cols-4 lg:grid-cols-7">
 		<select
 			bind:value={query.console}
 			onchange={() => submit()}
-			class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-medium text-slate-200 outline-none focus:border-[#00d4ff]"
+			class="rounded-lg border border-white/[0.09] bg-[#0b0b0e] px-3 py-2 text-xs font-medium text-zinc-200 outline-none focus:border-white/35"
 		>
 			<option value="all">{t('search.allConsoles')}</option>
 			{#each consoles as c}
@@ -98,7 +98,7 @@
 		<select
 			bind:value={query.region}
 			onchange={() => submit()}
-			class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-medium text-slate-200 outline-none focus:border-[#00d4ff]"
+			class="rounded-lg border border-white/[0.09] bg-[#0b0b0e] px-3 py-2 text-xs font-medium text-zinc-200 outline-none focus:border-white/35"
 		>
 			<option value="all">{t('search.anyRegion')}</option>
 			{#each regions as r}
@@ -109,7 +109,7 @@
 		<select
 			bind:value={query.language}
 			onchange={() => submit()}
-			class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-medium text-slate-200 outline-none focus:border-[#00d4ff]"
+			class="rounded-lg border border-white/[0.09] bg-[#0b0b0e] px-3 py-2 text-xs font-medium text-zinc-200 outline-none focus:border-white/35"
 		>
 			<option value="all">{t('search.anyLanguage')}</option>
 			{#each languages as l}
@@ -120,7 +120,7 @@
 		<select
 			bind:value={query.sort_by}
 			onchange={() => submit()}
-			class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-medium text-slate-200 outline-none focus:border-[#00d4ff]"
+			class="rounded-lg border border-white/[0.09] bg-[#0b0b0e] px-3 py-2 text-xs font-medium text-zinc-200 outline-none focus:border-white/35"
 		>
 			<option value="title_asc">{t('search.sortAZ')}</option>
 			<option value="title_desc">{t('search.sortZA')}</option>
@@ -134,21 +134,21 @@
 			placeholder={t('search.yearPlaceholder')}
 			min="1980"
 			max="2026"
-			class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-medium text-slate-200 placeholder-slate-500 outline-none focus:border-[#00d4ff]"
+			class="rounded-lg border border-white/[0.09] bg-[#0b0b0e] px-3 py-2 text-xs font-medium text-zinc-200 placeholder-zinc-500 outline-none focus:border-white/35"
 		/>
 
 		<select
 			bind:value={query.source}
 			onchange={() => submit()}
-			class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-medium text-slate-200 outline-none focus:border-[#00d4ff]"
+			class="rounded-lg border border-white/[0.09] bg-[#0b0b0e] px-3 py-2 text-xs font-medium text-zinc-200 outline-none focus:border-white/35"
 		>
 			{#each sources as s}
 				<option value={s.id}>{s.id === 'all' ? t('search.sourceAuto') : s.label}</option>
 			{/each}
 		</select>
 
-		<label class="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-semibold text-slate-200 hover:border-[#00d4ff]/50">
-			<input type="checkbox" bind:checked={query.only_local} onchange={() => submit()} class="accent-[#00d4ff]" />
+		<label class="flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-white/[0.09] bg-[#0b0b0e] px-3 py-2 text-xs font-medium text-zinc-200 transition hover:border-white/25">
+			<input type="checkbox" bind:checked={query.only_local} onchange={() => submit()} class="accent-white" />
 			<span>{t('search.onlyLocal')}</span>
 		</label>
 	</div>

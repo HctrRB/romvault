@@ -177,7 +177,19 @@ impl VimmSource {
             return Err(anyhow!("Vimm's Lair devolvió HTTP {}", resp.status()));
         }
         let html = resp.text().await?;
-        let parsed = Self::parse_listing_html(console, &html, limit);
+        let mut parsed = Self::parse_listing_html(console, &html, limit * 2);
+        let q_tokens: Vec<String> = text
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|s| s.to_lowercase())
+            .filter(|s| s.len() >= 2)
+            .collect();
+        if !q_tokens.is_empty() {
+            parsed.retain(|r| {
+                let hay = format!("{} {}", r.clean_title, r.title).to_lowercase();
+                q_tokens.iter().all(|tok| hay.contains(tok))
+            });
+        }
+        parsed.truncate(limit);
         if let Ok(mut guard) = vimm_cache().write() {
             if guard.len() > 96 {
                 guard.retain(|_, (ts, _)| ts.elapsed() < VIMM_CACHE_TTL);

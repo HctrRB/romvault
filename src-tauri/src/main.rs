@@ -12,7 +12,7 @@ fn main() {
         return;
     }
 
-    // Asegura el plugin userspace `autoaudiosink` (sin requerir sudo) para audio WebKitGTK + PipeWire
+    // Asegura el plugin userspace `autoaudiosink` si existe (sin requerir sudo ni romper equipos limpios)
     if let Some(home) = dirs::home_dir() {
         let gst_dir = home.join(".local/share/romvault/gst-plugins");
         if gst_dir.is_dir() {
@@ -21,6 +21,17 @@ fn main() {
                 _ => gst_dir.display().to_string(),
             };
             std::env::set_var("GST_PLUGIN_PATH", new_val);
+        }
+    }
+    // En equipos Linux limpios con PipeWire/PulseAudio, evitar bloqueos de WebKitGTK si falta gst-plugins local
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+        && std::env::var("XDG_SESSION_TYPE")
+            .map(|s| s.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+    {
+        // Mantener aceleración Wayland intacta; solo asegurar backend de audio SDL2 seguro en PipeWire/PulseAudio
+        if std::env::var_os("SDL_AUDIODRIVER").is_none() {
+            std::env::set_var("SDL_AUDIODRIVER", "pipewire,pulseaudio,alsa");
         }
     }
     romvault_lib::run();

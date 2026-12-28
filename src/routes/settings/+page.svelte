@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import Icon from '$lib/components/Icon.svelte';
+	import ImportModal from '$lib/components/ImportModal.svelte';
 	import {
 		api,
 		formatBytes,
@@ -8,10 +9,12 @@
 		type BiosStatusEntry,
 		type ConsoleEmulationOverride,
 		type DatSyncResult,
+		type DisplayMode,
 		type EmulationPresetMeta,
 		type JsonFeedTestResult,
 		type SourceHealth,
-		type StorageSummary
+		type StorageSummary,
+		type VideoFilter
 	} from '$lib/stores/api';
 	import {
 		AVAILABLE_LOCALES,
@@ -28,6 +31,7 @@
 	let saving = $state(false);
 	let syncing = $state(false);
 	let scanning = $state(false);
+	let importOpen = $state(false);
 	let health = $state<SourceHealth[]>([]);
 	let loadingHealth = $state(false);
 	let datResults = $state<DatSyncResult[]>([]);
@@ -129,6 +133,8 @@
 		return (
 			ov.resolution_scale != null ||
 			ov.aspect_ratio != null ||
+			ov.display_mode != null ||
+			ov.video_filter != null ||
 			ov.screen_layout != null ||
 			ov.color_correction != null ||
 			ov.audio_quality != null ||
@@ -145,6 +151,8 @@
 		};
 		if (next.resolution_scale == null) delete next.resolution_scale;
 		if (!next.aspect_ratio) delete next.aspect_ratio;
+		if (!next.display_mode) delete next.display_mode;
+		if (!next.video_filter) delete next.video_filter;
 		if (!next.screen_layout) delete next.screen_layout;
 		if (next.color_correction == null) delete next.color_correction;
 		if (!next.audio_quality) delete next.audio_quality;
@@ -394,8 +402,17 @@
 				api.getEmulationPresets().catch(() => [])
 			]);
 			if (!loadedCfg.emulation) {
-				loadedCfg.emulation = { preset: 'optimal_hd', per_console: {} };
+				loadedCfg.emulation = {
+					preset: 'optimal_hd',
+					display_mode: 'fit',
+					video_filter: 'smooth',
+					volume: 85,
+					per_console: {}
+				};
 			}
+			if (!loadedCfg.emulation.display_mode) loadedCfg.emulation.display_mode = 'fit';
+			if (!loadedCfg.emulation.video_filter) loadedCfg.emulation.video_filter = 'smooth';
+			if (loadedCfg.emulation.volume == null) loadedCfg.emulation.volume = 85;
 			if (!loadedCfg.emulation.per_console) {
 				loadedCfg.emulation.per_console = {};
 			}
@@ -414,11 +431,11 @@
 
 <div class="mx-auto flex max-w-5xl flex-col gap-6 px-6 pb-16 pt-24 lg:px-10">
 	<!-- Cabecera principal + único botón de guardar -->
-	<div class="flex flex-wrap items-center justify-between gap-4">
+	<div class="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-5">
 		<div>
-			<h1 class="text-3xl font-black tracking-tight text-white lg:text-4xl">{t('settings.title')}</h1>
-			<p class="text-sm text-slate-400">
-				{t('settings.savedIn')} <code class="text-[#00d4ff]">~/.config/romvault/config.toml</code>
+			<h1 class="text-3xl font-bold tracking-tight text-white">{t('settings.title')}</h1>
+			<p class="mt-1 text-xs text-zinc-500">
+				{t('settings.savedIn')} <code class="text-zinc-300">~/.config/romvault/config.toml</code>
 			</p>
 		</div>
 		<button
@@ -426,9 +443,9 @@
 			data-bp-focus="true"
 			disabled={saving || !cfg}
 			onclick={save}
-			class="bp-focusable flex items-center gap-2 rounded-2xl bg-[#00d4ff] px-6 py-3 text-sm font-extrabold text-slate-950 shadow-lg shadow-[#00d4ff]/25 hover:bg-[#38bdf8] disabled:opacity-50"
+			class="bp-focusable flex items-center gap-2 rounded-md bg-white px-5 py-2.5 text-xs font-bold text-black transition hover:bg-zinc-200 disabled:opacity-50"
 		>
-			<Icon name="check" size={18} />
+			<Icon name="check" size={16} />
 			<span>{saving ? t('settings.saving') : t('settings.saveBtn')}</span>
 		</button>
 	</div>
@@ -439,9 +456,9 @@
 			<button
 				type="button"
 				onclick={() => scrollToSection(sec.id)}
-				class="rounded-full border border-white/10 bg-[#151728] px-3.5 py-1.5 text-xs font-bold text-slate-300 transition hover:border-[#00d4ff]/50 hover:text-white"
+				class="rounded-md border border-white/[0.09] bg-[#111114] px-3 py-1.5 text-xs font-medium text-zinc-400 transition hover:border-white/25 hover:text-white"
 			>
-				<span class="mr-1.5 text-[#00d4ff]">{idx + 1}.</span>{t(sec.labelKey)}
+				<span class="mr-1.5 text-zinc-500">{idx + 1}.</span>{t(sec.labelKey)}
 			</button>
 		{/each}
 	</nav>
@@ -450,7 +467,7 @@
 		<div class="py-12 text-center text-slate-400">{t('settings.loading')}</div>
 	{:else}
 		<!-- 1. GENERAL (Idioma y apariencia) -->
-		<section id="sec-general" class="scroll-mt-24 rounded-3xl border border-white/10 bg-[#16162b] p-6">
+		<section id="sec-general" class="scroll-mt-24 rounded-xl border border-white/[0.08] bg-[#111114] p-6">
 			<div class="flex flex-wrap items-center justify-between gap-4">
 				<div>
 					<h2 class="text-xl font-extrabold text-white">1. {t('settings.langSectionTitle')}</h2>
@@ -463,8 +480,8 @@
 							data-bp-focus="true"
 							onclick={() => chooseLanguage(loc.id)}
 							class="bp-focusable flex items-center gap-2 rounded-xl border px-4 py-2 text-xs font-extrabold transition {i18nState.locale === loc.id
-								? 'border-[#00d4ff] bg-[#00d4ff]/20 text-white'
-								: 'border-white/10 bg-[#101024] text-slate-300 hover:border-white/25 hover:text-white'}"
+								? 'border-white bg-white text-black'
+								: 'border-white/10 bg-[#0b0b0e] text-slate-300 hover:border-white/25 hover:text-white'}"
 						>
 							<span class="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px]">{loc.short}</span>
 							<span>{loc.label}</span>
@@ -475,14 +492,14 @@
 
 			<div class="mt-4 border-t border-white/10 pt-4">
 				<label class="inline-flex cursor-pointer items-center gap-2.5 text-sm font-semibold text-slate-200">
-					<input type="checkbox" bind:checked={cfg.general.fullscreen} class="accent-[#00d4ff]" />
+					<input type="checkbox" bind:checked={cfg.general.fullscreen} class="accent-white" />
 					<span>{t('settings.fullscreenStart')}</span>
 				</label>
 			</div>
 		</section>
 
 		<!-- 2. EMULACIÓN (Perfiles generales + Steam Deck + Ajustes por consola + Motores offline) -->
-		<section id="sec-emulation" class="scroll-mt-24 rounded-3xl border border-[#00d4ff]/25 bg-[#16162b] p-6">
+		<section id="sec-emulation" class="scroll-mt-24 rounded-xl border border-white/[0.08] bg-[#111114] p-6">
 			<div class="mb-5">
 				<h2 class="text-xl font-extrabold text-white">2. {t('settings.emuTitle')}</h2>
 				<p class="mt-1 text-xs text-slate-400">{t('settings.emuDesc')}</p>
@@ -496,14 +513,14 @@
 						data-bp-focus="true"
 						onclick={() => selectPreset(preset.id)}
 						class="bp-focusable flex flex-col rounded-2xl border p-4 text-left transition {cfg.emulation.preset === preset.id
-							? 'border-[#00d4ff] bg-[#00d4ff]/10 shadow-lg shadow-[#00d4ff]/10'
-							: 'border-white/10 bg-[#101024] hover:border-white/25 hover:bg-white/[0.04]'}"
+							? 'border-white bg-white/[0.08]'
+							: 'border-white/10 bg-[#0b0b0e] hover:border-white/25 hover:bg-white/[0.04]'}"
 					>
 						<div class="flex items-center justify-between gap-2">
 							<div class="flex items-center gap-2">
 								<span
 									class="flex h-4 w-4 items-center justify-center rounded-full border {cfg.emulation.preset === preset.id
-										? 'border-[#00d4ff] bg-[#00d4ff] text-slate-950'
+										? 'border-white bg-white text-black'
 										: 'border-slate-500'}"
 								>
 									{#if cfg.emulation.preset === preset.id}
@@ -514,9 +531,9 @@
 							</div>
 							<span
 								class="rounded-full px-2.5 py-0.5 text-[10px] font-bold {cfg.emulation.preset === preset.id
-									? 'bg-[#00d4ff]/25 text-[#00d4ff]'
+									? 'bg-white/15 text-white'
 									: preset.id === 'steam_deck'
-										? 'bg-indigo-500/20 text-indigo-300'
+										? 'bg-white/[0.1] text-zinc-200'
 										: 'bg-white/10 text-slate-300'}"
 							>
 								{preset.badge}
@@ -535,8 +552,55 @@
 				{/each}
 			</div>
 
+			<!-- Ajustes estándar globales de pantalla, filtro y volumen (aplicados a las 10 consolas) -->
+			<div class="mt-5 rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
+				<div class="mb-3">
+					<h3 class="text-sm font-extrabold text-white">{t('settings.globalVideoTitle')}</h3>
+					<p class="text-[11px] text-slate-400">{t('settings.globalVideoDesc')}</p>
+				</div>
+				<div class="grid gap-3 sm:grid-cols-3">
+					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-300">
+						{t('settings.optDisplayMode')}
+						<select
+							bind:value={cfg.emulation.display_mode}
+							onchange={() => refreshEffectiveOptions()}
+							class="rounded-xl border border-white/10 bg-[#111114] px-3 py-2 text-xs text-white outline-none focus:border-white/35"
+						>
+							<option value="fit">{t('settings.optDisplayFit')}</option>
+							<option value="fill">{t('settings.optDisplayFill')}</option>
+							<option value="integer">{t('settings.optDisplayInteger')}</option>
+						</select>
+					</label>
+
+					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-300">
+						{t('settings.optFilter')}
+						<select
+							bind:value={cfg.emulation.video_filter}
+							onchange={() => refreshEffectiveOptions()}
+							class="rounded-xl border border-white/10 bg-[#111114] px-3 py-2 text-xs text-white outline-none focus:border-white/35"
+						>
+							<option value="smooth">{t('settings.optFilterSmooth')}</option>
+							<option value="sharp">{t('settings.optFilterSharp')}</option>
+							<option value="crt">{t('settings.optFilterCrt')}</option>
+						</select>
+					</label>
+
+					<label class="flex flex-col gap-1.5 text-xs font-semibold text-slate-300">
+						<span>{t('settings.optVolume', { vol: cfg.emulation.volume })}</span>
+						<input
+							type="range"
+							min="0"
+							max="100"
+							step="5"
+							bind:value={cfg.emulation.volume}
+							class="mt-1.5 accent-white"
+						/>
+					</label>
+				</div>
+			</div>
+
 			<!-- Ajustes individuales por consola -->
-			<div class="mt-6 rounded-2xl border border-white/10 bg-[#101024] p-4">
+			<div class="mt-6 rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
 				<div class="mb-3 flex flex-wrap items-center justify-between gap-2">
 					<div>
 						<h3 class="text-sm font-extrabold text-white">{t('settings.perConsoleTitle')}</h3>
@@ -559,8 +623,8 @@
 							type="button"
 							onclick={() => selectConsoleTab(tab.id)}
 							class="flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition {selectedConsole === tab.id
-								? 'border-[#00d4ff] bg-[#00d4ff]/20 text-white'
-								: 'border-white/10 bg-[#16162b] text-slate-300 hover:border-white/25 hover:text-white'}"
+								? 'border-white bg-white text-black'
+								: 'border-white/10 bg-[#111114] text-slate-300 hover:border-white/25 hover:text-white'}"
 						>
 							<span>{tab.label}</span>
 							{#if hasConsoleOverride(tab.id)}
@@ -586,6 +650,40 @@
 				</div>
 
 				<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-300">
+						{t('settings.optDisplayMode')}
+						<select
+							value={selectedOverride.display_mode ?? ''}
+							onchange={(e) => {
+								const v = (e.currentTarget as HTMLSelectElement).value as DisplayMode | '';
+								patchConsoleOverride(selectedConsole, { display_mode: v || null });
+							}}
+							class="rounded-xl border border-white/10 bg-[#111114] px-3 py-2 text-xs text-white outline-none focus:border-white/35"
+						>
+							<option value="">{t('settings.inheritOption')}</option>
+							<option value="fit">{t('settings.optDisplayFit')}</option>
+							<option value="fill">{t('settings.optDisplayFill')}</option>
+							<option value="integer">{t('settings.optDisplayInteger')}</option>
+						</select>
+					</label>
+
+					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-300">
+						{t('settings.optFilter')}
+						<select
+							value={selectedOverride.video_filter ?? ''}
+							onchange={(e) => {
+								const v = (e.currentTarget as HTMLSelectElement).value as VideoFilter | '';
+								patchConsoleOverride(selectedConsole, { video_filter: v || null });
+							}}
+							class="rounded-xl border border-white/10 bg-[#111114] px-3 py-2 text-xs text-white outline-none focus:border-white/35"
+						>
+							<option value="">{t('settings.inheritOption')}</option>
+							<option value="smooth">{t('settings.optFilterSmooth')}</option>
+							<option value="sharp">{t('settings.optFilterSharp')}</option>
+							<option value="crt">{t('settings.optFilterCrt')}</option>
+						</select>
+					</label>
+
 					{#if HAS_RESOLUTION.has(selectedConsole)}
 						<label class="flex flex-col gap-1 text-xs font-semibold text-slate-300">
 							{t('settings.optResolution')}
@@ -595,7 +693,7 @@
 									const v = (e.currentTarget as HTMLSelectElement).value;
 									patchConsoleOverride(selectedConsole, { resolution_scale: v ? Number(v) : null });
 								}}
-								class="rounded-xl border border-white/10 bg-[#16162b] px-3 py-2 text-xs text-white outline-none focus:border-[#00d4ff]"
+								class="rounded-xl border border-white/10 bg-[#111114] px-3 py-2 text-xs text-white outline-none focus:border-white/35"
 							>
 								<option value="">{t('settings.inheritOption')}</option>
 								<option value="1">{t('settings.optRes1')}</option>
@@ -614,7 +712,7 @@
 									const v = (e.currentTarget as HTMLSelectElement).value;
 									patchConsoleOverride(selectedConsole, { aspect_ratio: v || null });
 								}}
-								class="rounded-xl border border-white/10 bg-[#16162b] px-3 py-2 text-xs text-white outline-none focus:border-[#00d4ff]"
+								class="rounded-xl border border-white/10 bg-[#111114] px-3 py-2 text-xs text-white outline-none focus:border-white/35"
 							>
 								<option value="">{t('settings.inheritOption')}</option>
 								<option value="4:3">{t('settings.optAspect43')}</option>
@@ -632,7 +730,7 @@
 									const v = (e.currentTarget as HTMLSelectElement).value;
 									patchConsoleOverride(selectedConsole, { screen_layout: v || null });
 								}}
-								class="rounded-xl border border-white/10 bg-[#16162b] px-3 py-2 text-xs text-white outline-none focus:border-[#00d4ff]"
+								class="rounded-xl border border-white/10 bg-[#111114] px-3 py-2 text-xs text-white outline-none focus:border-white/35"
 							>
 								<option value="">{t('settings.inheritOption')}</option>
 								<option value="large_screen">{t('settings.optLayoutLarge')}</option>
@@ -653,7 +751,7 @@
 										color_correction: v === '' ? null : v === 'true'
 									});
 								}}
-								class="rounded-xl border border-white/10 bg-[#16162b] px-3 py-2 text-xs text-white outline-none focus:border-[#00d4ff]"
+								class="rounded-xl border border-white/10 bg-[#111114] px-3 py-2 text-xs text-white outline-none focus:border-white/35"
 							>
 								<option value="">{t('settings.inheritOption')}</option>
 								<option value="true">{t('settings.optColorOn')}</option>
@@ -671,7 +769,7 @@
 									const v = (e.currentTarget as HTMLSelectElement).value;
 									patchConsoleOverride(selectedConsole, { audio_quality: v || null });
 								}}
-								class="rounded-xl border border-white/10 bg-[#16162b] px-3 py-2 text-xs text-white outline-none focus:border-[#00d4ff]"
+								class="rounded-xl border border-white/10 bg-[#111114] px-3 py-2 text-xs text-white outline-none focus:border-white/35"
 							>
 								<option value="">{t('settings.inheritOption')}</option>
 								<option value="high">{t('settings.optAudioHigh')}</option>
@@ -689,7 +787,7 @@
 									const v = (e.currentTarget as HTMLSelectElement).value;
 									patchConsoleOverride(selectedConsole, { language: v || null });
 								}}
-								class="rounded-xl border border-white/10 bg-[#16162b] px-3 py-2 text-xs text-white outline-none focus:border-[#00d4ff]"
+								class="rounded-xl border border-white/10 bg-[#111114] px-3 py-2 text-xs text-white outline-none focus:border-white/35"
 							>
 								<option value="">{t('settings.inheritOption')}</option>
 								<option value="Spanish">{t('settings.optLangEs')}</option>
@@ -701,7 +799,7 @@
 				</div>
 
 				<!-- Opciones avanzadas clave=valor Libretro -->
-				<details class="mt-4 rounded-xl border border-white/10 bg-[#16162b]/70 p-3">
+				<details class="mt-4 rounded-xl border border-white/10 bg-[#111114]/70 p-3">
 					<summary class="cursor-pointer select-none text-xs font-bold text-slate-200">
 						{t('settings.advancedSummary', { count: Object.keys(selectedOverride.custom_options ?? {}).length })}
 					</summary>
@@ -711,7 +809,7 @@
 					{#if selectedOverride.custom_options && Object.keys(selectedOverride.custom_options).length > 0}
 						<div class="mt-2.5 space-y-1.5">
 							{#each Object.entries(selectedOverride.custom_options) as [k, v]}
-								<div class="flex items-center justify-between gap-2 rounded-lg bg-[#101024] px-2.5 py-1.5 font-mono text-[11px]">
+								<div class="flex items-center justify-between gap-2 rounded-lg bg-[#0b0b0e] px-2.5 py-1.5 font-mono text-[11px]">
 									<span class="truncate text-slate-200">
 										<span class="text-[#00d4ff]">{k}</span> = <span class="text-emerald-300">{v}</span>
 									</span>
@@ -730,12 +828,12 @@
 						<input
 							bind:value={customOptKey}
 							placeholder="libretro_key"
-							class="rounded-lg border border-white/10 bg-[#101024] px-2.5 py-1.5 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-[#00d4ff]"
+							class="rounded-lg border border-white/10 bg-[#0b0b0e] px-2.5 py-1.5 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-white/35"
 						/>
 						<input
 							bind:value={customOptVal}
 							placeholder="value"
-							class="rounded-lg border border-white/10 bg-[#101024] px-2.5 py-1.5 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-[#00d4ff]"
+							class="rounded-lg border border-white/10 bg-[#0b0b0e] px-2.5 py-1.5 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-white/35"
 						/>
 						<button
 							type="button"
@@ -749,13 +847,13 @@
 				</details>
 
 				<!-- Vista previa en vivo de opciones efectivas reales -->
-				<details class="mt-2.5 rounded-xl border border-white/10 bg-[#16162b]/50 p-3">
+				<details class="mt-2.5 rounded-xl border border-white/10 bg-[#111114]/50 p-3">
 					<summary class="cursor-pointer select-none text-xs font-bold text-slate-300">
 						{t('settings.effectiveSummary', { count: Object.keys(effectiveOptions).length })}
 					</summary>
 					<div class="mt-2.5 grid gap-1.5 sm:grid-cols-2">
 						{#each Object.entries(effectiveOptions) as [k, v]}
-							<div class="flex items-center justify-between gap-2 rounded-lg bg-[#101024] px-2.5 py-1 font-mono text-[11px]">
+							<div class="flex items-center justify-between gap-2 rounded-lg bg-[#0b0b0e] px-2.5 py-1 font-mono text-[11px]">
 								<span class="truncate text-slate-400">{k}</span>
 								<span class="shrink-0 font-bold text-[#00d4ff]">{v}</span>
 							</div>
@@ -765,7 +863,7 @@
 			</div>
 
 			<!-- Caché offline de los 10 motores integrados -->
-			<div class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#101024] p-4">
+			<div class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
 				<div class="max-w-2xl">
 					<div class="text-sm font-bold text-white">{t('settings.offlineEnginesTitle')}</div>
 					<div class="text-xs text-slate-400">{t('settings.offlineEnginesDesc')}</div>
@@ -780,7 +878,7 @@
 				</button>
 			</div>
 
-			<details class="mt-3 rounded-2xl border border-white/10 bg-[#101024]/70 p-3.5">
+			<details class="mt-3 rounded-2xl border border-white/10 bg-[#0b0b0e]/70 p-3.5">
 				<summary class="cursor-pointer select-none text-xs font-bold text-slate-300">
 					{t('settings.advancedEjsSummary')}
 				</summary>
@@ -789,14 +887,14 @@
 					<input
 						bind:value={cfg.general.emulatorjs_data_url}
 						placeholder="https://cdn.emulatorjs.org/stable/data/"
-						class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2 font-mono text-xs text-white outline-none focus:border-[#00d4ff]"
+						class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2 font-mono text-xs text-white outline-none focus:border-white/35"
 					/>
 				</label>
 			</details>
 		</section>
 
 		<!-- 3. BIOS DEL SISTEMA -->
-		<section id="sec-bios" class="scroll-mt-24 rounded-3xl border border-white/10 bg-[#16162b] p-6">
+		<section id="sec-bios" class="scroll-mt-24 rounded-xl border border-white/[0.08] bg-[#111114] p-6">
 			<div class="mb-4 flex flex-wrap items-center justify-between gap-3">
 				<div>
 					<h2 class="text-xl font-extrabold text-white">3. {t('settings.biosTitle')}</h2>
@@ -816,7 +914,7 @@
 
 			<div class="grid gap-3 md:grid-cols-2">
 				{#each biosStatus as b}
-					<div class="rounded-2xl border border-white/10 bg-[#101024] p-4">
+					<div class="rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
 						<div class="flex items-center justify-between gap-2">
 							<span class="text-sm font-bold text-white">{b.console_name}</span>
 							{#if b.status === 'ready_bios'}
@@ -848,13 +946,21 @@
 		</section>
 
 		<!-- 4. BIBLIOTECA, RUTAS, VERIFICACIÓN Y PORTADAS -->
-		<section id="sec-library" class="scroll-mt-24 rounded-3xl border border-white/10 bg-[#16162b] p-6">
+		<section id="sec-library" class="scroll-mt-24 rounded-xl border border-white/[0.08] bg-[#111114] p-6">
 			<div class="mb-4 flex flex-wrap items-start justify-between gap-3">
 				<div>
 					<h2 class="text-xl font-extrabold text-white">4. {t('settings.libraryTitle')}</h2>
 					<p class="mt-1 text-xs text-slate-400">{t('settings.libraryDesc')}</p>
 				</div>
 				<div class="flex flex-wrap gap-2">
+					<button
+						type="button"
+						data-bp-focus="true"
+						onclick={() => (importOpen = true)}
+						class="bp-focusable flex items-center gap-2 rounded-xl bg-white px-3.5 py-2 text-xs font-bold text-black hover:bg-zinc-200"
+					>
+						<Icon name="folder" size={14} /> {t('mylist.importBtn')}
+					</button>
 					<button
 						type="button"
 						data-bp-focus="true"
@@ -877,7 +983,7 @@
 						type="button"
 						disabled={repairingCovers}
 						onclick={repairAllCovers}
-						class="flex items-center gap-2 rounded-xl bg-[#00d4ff] px-3.5 py-2 text-xs font-extrabold text-slate-950 hover:bg-[#38bdf8] disabled:opacity-50"
+						class="flex items-center gap-2 rounded-xl bg-white px-3.5 py-2 text-xs font-bold text-black hover:bg-zinc-200 disabled:opacity-50"
 					>
 						<Icon name="sparkles" size={14} /> {repairingCovers ? t('settings.repairingCovers') : t('settings.repairCovers')}
 					</button>
@@ -895,34 +1001,34 @@
 			<div class="grid gap-4 md:grid-cols-2">
 				<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 					{t('settings.romsDir')}
-					<input bind:value={cfg.paths.roms_dir} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm text-white outline-none focus:border-[#00d4ff]" />
+					<input bind:value={cfg.paths.roms_dir} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2.5 text-sm text-white outline-none focus:border-white/35" />
 				</label>
 				<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 					{t('settings.mediaDir')}
-					<input bind:value={cfg.paths.media_dir} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm text-white outline-none focus:border-[#00d4ff]" />
+					<input bind:value={cfg.paths.media_dir} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2.5 text-sm text-white outline-none focus:border-white/35" />
 				</label>
 				<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 					{t('settings.aria2Path')}
-					<input bind:value={cfg.downloads.aria2_path} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm text-white outline-none focus:border-[#00d4ff]" />
+					<input bind:value={cfg.downloads.aria2_path} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2.5 text-sm text-white outline-none focus:border-white/35" />
 				</label>
 				<div class="grid grid-cols-2 gap-3">
 					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 						{t('settings.maxConcurrent')}
-						<input type="number" min="1" max="6" bind:value={cfg.downloads.max_concurrent} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm text-white outline-none focus:border-[#00d4ff]" />
+						<input type="number" min="1" max="6" bind:value={cfg.downloads.max_concurrent} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2.5 text-sm text-white outline-none focus:border-white/35" />
 					</label>
 					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 						{t('settings.maxRetries')}
-						<input type="number" min="1" max="5" bind:value={cfg.downloads.max_retries} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm text-white outline-none focus:border-[#00d4ff]" />
+						<input type="number" min="1" max="5" bind:value={cfg.downloads.max_retries} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2.5 text-sm text-white outline-none focus:border-white/35" />
 					</label>
 				</div>
 			</div>
 
 			<div class="mt-4 flex flex-wrap gap-x-6 gap-y-2.5 text-sm text-slate-200">
-				<label class="flex items-center gap-2"><input type="checkbox" bind:checked={cfg.downloads.verify_after_download} class="accent-[#00d4ff]" /> {t('settings.verifyAfter')}</label>
-				<label class="flex items-center gap-2"><input type="checkbox" bind:checked={cfg.downloads.auto_rename} class="accent-[#00d4ff]" /> {t('settings.autoRename')}</label>
-				<label class="flex items-center gap-2"><input type="checkbox" bind:checked={cfg.downloads.auto_organize} class="accent-[#00d4ff]" /> {t('settings.autoOrganize')}</label>
-				<label class="flex items-center gap-2"><input type="checkbox" bind:checked={cfg.metadata.use_openvgdb} class="accent-[#00d4ff]" /> {t('settings.useOpenVgdb')}</label>
-				<label class="flex items-center gap-2"><input type="checkbox" bind:checked={cfg.metadata.use_libretro_thumbnails} class="accent-[#00d4ff]" /> {t('settings.useLibretroThumbs')}</label>
+				<label class="flex items-center gap-2"><input type="checkbox" bind:checked={cfg.downloads.verify_after_download} class="accent-white" /> {t('settings.verifyAfter')}</label>
+				<label class="flex items-center gap-2"><input type="checkbox" bind:checked={cfg.downloads.auto_rename} class="accent-white" /> {t('settings.autoRename')}</label>
+				<label class="flex items-center gap-2"><input type="checkbox" bind:checked={cfg.downloads.auto_organize} class="accent-white" /> {t('settings.autoOrganize')}</label>
+				<label class="flex items-center gap-2"><input type="checkbox" bind:checked={cfg.metadata.use_openvgdb} class="accent-white" /> {t('settings.useOpenVgdb')}</label>
+				<label class="flex items-center gap-2"><input type="checkbox" bind:checked={cfg.metadata.use_libretro_thumbnails} class="accent-white" /> {t('settings.useLibretroThumbs')}</label>
 			</div>
 
 			{#if datResults.length > 0}
@@ -936,48 +1042,48 @@
 			{/if}
 
 			<!-- Credenciales opcionales plegables -->
-			<details class="mt-4 rounded-2xl border border-white/10 bg-[#101024] p-4">
+			<details class="mt-4 rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
 				<summary class="cursor-pointer select-none text-xs font-bold text-slate-200">
 					{t('settings.credentialsSummary')}
 				</summary>
 				<div class="mt-4 grid gap-4 md:grid-cols-2">
 					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 						ScreenScraper Dev ID
-						<input bind:value={cfg.metadata.screenscraper_dev_id} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2 text-sm text-white outline-none focus:border-[#00d4ff]" />
+						<input bind:value={cfg.metadata.screenscraper_dev_id} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2 text-sm text-white outline-none focus:border-white/35" />
 					</label>
 					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 						ScreenScraper Dev Password
-						<input type="password" bind:value={cfg.metadata.screenscraper_dev_password} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2 text-sm text-white outline-none focus:border-[#00d4ff]" />
+						<input type="password" bind:value={cfg.metadata.screenscraper_dev_password} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2 text-sm text-white outline-none focus:border-white/35" />
 					</label>
 					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 						ScreenScraper User
-						<input bind:value={cfg.metadata.screenscraper_user_id} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2 text-sm text-white outline-none focus:border-[#00d4ff]" />
+						<input bind:value={cfg.metadata.screenscraper_user_id} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2 text-sm text-white outline-none focus:border-white/35" />
 					</label>
 					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 						ScreenScraper Password
-						<input type="password" bind:value={cfg.metadata.screenscraper_user_password} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2 text-sm text-white outline-none focus:border-[#00d4ff]" />
+						<input type="password" bind:value={cfg.metadata.screenscraper_user_password} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2 text-sm text-white outline-none focus:border-white/35" />
 					</label>
 					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 						IGDB Client ID (Twitch)
-						<input bind:value={cfg.metadata.igdb_client_id} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2 text-sm text-white outline-none focus:border-[#00d4ff]" />
+						<input bind:value={cfg.metadata.igdb_client_id} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2 text-sm text-white outline-none focus:border-white/35" />
 					</label>
 					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 						IGDB Client Secret (Twitch)
-						<input type="password" bind:value={cfg.metadata.igdb_client_secret} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2 text-sm text-white outline-none focus:border-[#00d4ff]" />
+						<input type="password" bind:value={cfg.metadata.igdb_client_secret} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2 text-sm text-white outline-none focus:border-white/35" />
 					</label>
 					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 						TheGamesDB API Key
-						<input bind:value={cfg.metadata.thegamesdb_api_key} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2 text-sm text-white outline-none focus:border-[#00d4ff]" />
+						<input bind:value={cfg.metadata.thegamesdb_api_key} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2 text-sm text-white outline-none focus:border-white/35" />
 					</label>
 					<label class="flex flex-col gap-1 text-xs font-semibold text-slate-400">
 						RetroAPI URL
-						<input bind:value={cfg.metadata.retroapi_url} class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2 text-sm text-white outline-none focus:border-[#00d4ff]" />
+						<input bind:value={cfg.metadata.retroapi_url} class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2 text-sm text-white outline-none focus:border-white/35" />
 					</label>
 				</div>
 			</details>
 
 			<!-- Playlists .lpl opcionales plegables -->
-			<details class="mt-3 rounded-2xl border border-white/10 bg-[#101024] p-4">
+			<details class="mt-3 rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
 				<summary class="cursor-pointer select-none text-xs font-bold text-slate-200">
 					{t('settings.lplSummary')}
 				</summary>
@@ -988,7 +1094,7 @@
 							type="button"
 							disabled={exportingLpl}
 							onclick={exportLpl}
-							class="rounded-xl bg-[#00d4ff] px-4 py-2 text-xs font-extrabold text-slate-950 hover:bg-[#38bdf8] disabled:opacity-50"
+							class="rounded-md bg-white px-4 py-2 text-xs font-bold text-black hover:bg-zinc-200 disabled:opacity-50"
 						>
 							{exportingLpl ? t('settings.exporting') : t('settings.exportLpl')}
 						</button>
@@ -997,7 +1103,7 @@
 						<input
 							bind:value={lplImportPath}
 							placeholder="/path/to/Nintendo - Super Nintendo Entertainment System.lpl"
-							class="flex-1 rounded-xl border border-white/10 bg-[#16162b] px-3 py-2 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-[#00d4ff]"
+							class="flex-1 rounded-xl border border-white/10 bg-[#111114] px-3 py-2 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-white/35"
 						/>
 						<button
 							type="button"
@@ -1013,7 +1119,7 @@
 		</section>
 
 		<!-- 5. FUENTES DE ROMS + FEEDS JSON -->
-		<section id="sec-sources" class="scroll-mt-24 rounded-3xl border border-white/10 bg-[#16162b] p-6">
+		<section id="sec-sources" class="scroll-mt-24 rounded-xl border border-white/[0.08] bg-[#111114] p-6">
 			<div class="mb-4 flex flex-wrap items-center justify-between gap-3">
 				<div>
 					<h2 class="text-xl font-extrabold text-white">5. {t('settings.sourcesTitle')}</h2>
@@ -1032,12 +1138,12 @@
 
 			<div class="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
 				{#if health.length === 0 && loadingHealth}
-					<div class="col-span-full rounded-2xl border border-white/10 bg-[#101024] p-4 text-xs text-slate-400">
+					<div class="col-span-full rounded-2xl border border-white/10 bg-[#0b0b0e] p-4 text-xs text-slate-400">
 						{t('settings.checkingBg')}
 					</div>
 				{:else}
 					{#each health as s}
-						<div class="rounded-2xl border border-white/10 bg-[#101024] p-4">
+						<div class="rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
 							<div class="flex items-center justify-between gap-2">
 								<span class="text-sm font-bold text-white">{s.name}</span>
 								<span class="h-2.5 w-2.5 rounded-full {s.available ? 'bg-emerald-400' : 'bg-rose-400'}"></span>
@@ -1052,14 +1158,14 @@
 			</div>
 
 			<div class="mt-5 grid gap-3 sm:grid-cols-2 md:grid-cols-4">
-				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_archive_org} class="accent-[#00d4ff]" /> Archive.org</label>
-				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_retrostic} class="accent-[#00d4ff]" /> Retrostic CDN</label>
-				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_vimm} class="accent-[#00d4ff]" /> Vimm's Lair</label>
-				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_minerva} class="accent-[#00d4ff]" /> Minerva / Myrient API</label>
-				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_romsfun} class="accent-[#00d4ff]" /> RomsFun</label>
-				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_wowroms} class="accent-[#00d4ff]" /> WowROMs</label>
-				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_lolroms} class="accent-[#00d4ff]" /> LoLROMs</label>
-				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.wayback_fallback} class="accent-[#00d4ff]" /> Wayback</label>
+				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_archive_org} class="accent-white" /> Archive.org</label>
+				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_retrostic} class="accent-white" /> Retrostic CDN</label>
+				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_vimm} class="accent-white" /> Vimm's Lair</label>
+				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_minerva} class="accent-white" /> Minerva / Myrient API</label>
+				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_romsfun} class="accent-white" /> RomsFun</label>
+				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_wowroms} class="accent-white" /> WowROMs</label>
+				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.enable_lolroms} class="accent-white" /> LoLROMs</label>
+				<label class="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" bind:checked={cfg.sources.wayback_fallback} class="accent-white" /> Wayback</label>
 			</div>
 
 			<!-- Feeds JSON personalizados -->
@@ -1069,8 +1175,8 @@
 
 				<div class="space-y-2.5">
 					{#each cfg.sources.json_feeds as feed, i}
-						<div class="flex flex-col gap-2 rounded-2xl border border-white/10 bg-[#101024] p-3.5 sm:flex-row sm:items-center">
-							<input type="checkbox" bind:checked={feed.enabled} class="accent-[#00d4ff]" />
+						<div class="flex flex-col gap-2 rounded-2xl border border-white/10 bg-[#0b0b0e] p-3.5 sm:flex-row sm:items-center">
+							<input type="checkbox" bind:checked={feed.enabled} class="accent-white" />
 							<div class="min-w-0 flex-1">
 								<div class="truncate text-sm font-bold text-white">{feed.name}</div>
 								<div class="truncate font-mono text-xs text-slate-400">{feed.url}</div>
@@ -1100,12 +1206,12 @@
 					<input
 						bind:value={newFeedName}
 						placeholder={t('settings.feedNamePlaceholder')}
-						class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm text-white placeholder-slate-500 outline-none focus:border-[#00d4ff]"
+						class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2.5 text-sm text-white placeholder-slate-500 outline-none focus:border-white/35"
 					/>
 					<input
 						bind:value={newFeedUrl}
 						placeholder="https://raw.githubusercontent.com/.../roms.json"
-						class="rounded-xl border border-white/10 bg-[#0f1022] px-3 py-2.5 text-sm font-mono text-white placeholder-slate-500 outline-none focus:border-[#00d4ff]"
+						class="rounded-xl border border-white/10 bg-[#0b0b0e] px-3 py-2.5 text-sm font-mono text-white placeholder-slate-500 outline-none focus:border-white/35"
 					/>
 					<button
 						type="button"
@@ -1119,7 +1225,7 @@
 						type="button"
 						disabled={!newFeedUrl.trim()}
 						onclick={addJsonFeed}
-						class="rounded-xl bg-[#00d4ff] px-4 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-[#38bdf8] disabled:opacity-50"
+						class="rounded-md bg-white px-4 py-2.5 text-xs font-bold text-black hover:bg-zinc-200 disabled:opacity-50"
 					>
 						{t('settings.addJson')}
 					</button>
@@ -1137,7 +1243,7 @@
 		</section>
 
 		<!-- 6. ALMACENAMIENTO Y MANTENIMIENTO -->
-		<section id="sec-storage" class="scroll-mt-24 rounded-3xl border border-white/10 bg-[#16162b] p-6">
+		<section id="sec-storage" class="scroll-mt-24 rounded-xl border border-white/[0.08] bg-[#111114] p-6">
 			<div class="mb-4 flex flex-wrap items-center justify-between gap-3">
 				<div>
 					<h2 class="text-xl font-extrabold text-white">6. {t('settings.storageTitle')}</h2>
@@ -1148,7 +1254,7 @@
 					data-bp-focus="true"
 					disabled={cleaningStorage}
 					onclick={runCleanup}
-					class="bp-focusable flex items-center gap-2 rounded-xl bg-[#00d4ff] px-4 py-2 text-xs font-extrabold text-slate-950 hover:bg-[#38bdf8] disabled:opacity-50"
+					class="bp-focusable flex items-center gap-2 rounded-md bg-white px-4 py-2 text-xs font-bold text-black hover:bg-zinc-200 disabled:opacity-50"
 				>
 					<Icon name="trash" size={15} />
 					{cleaningStorage ? t('settings.cleaning') : t('settings.cleanStorage')}
@@ -1157,31 +1263,31 @@
 
 			{#if storage}
 				<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-					<div class="rounded-2xl border border-white/10 bg-[#101024] p-4">
+					<div class="rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
 						<div class="text-xs font-semibold text-slate-400">{t('settings.romsLibrary')}</div>
 						<div class="mt-1 text-xl font-black text-white">{formatBytes(storage.roms_bytes)}</div>
 						{#if storage.missing_local_roms > 0}
 							<div class="mt-1 text-[11px] font-semibold text-amber-300">{t('settings.orphanPaths', { count: storage.missing_local_roms })}</div>
 						{/if}
 					</div>
-					<div class="rounded-2xl border border-white/10 bg-[#101024] p-4">
+					<div class="rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
 						<div class="text-xs font-semibold text-slate-400">{t('settings.dlTemps')}</div>
 						<div class="mt-1 text-xl font-black text-[#00d4ff]">{formatBytes(storage.downloads_temp_bytes)}</div>
 						<div class="mt-1 text-[11px] text-slate-400">{t('settings.tempFiles', { count: storage.orphan_parts_count })}</div>
 					</div>
-					<div class="rounded-2xl border border-white/10 bg-[#101024] p-4">
+					<div class="rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
 						<div class="text-xs font-semibold text-slate-400">{t('settings.offlineMotors')}</div>
 						<div class="mt-1 text-xl font-black text-emerald-300">{formatBytes(storage.ejs_cache_bytes)}</div>
 					</div>
-					<div class="rounded-2xl border border-white/10 bg-[#101024] p-4">
+					<div class="rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
 						<div class="text-xs font-semibold text-slate-400">{t('settings.coversCache')}</div>
 						<div class="mt-1 text-xl font-black text-white">{formatBytes(storage.media_bytes)}</div>
 					</div>
-					<div class="rounded-2xl border border-white/10 bg-[#101024] p-4">
+					<div class="rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
 						<div class="text-xs font-semibold text-slate-400">{t('settings.systemBios')}</div>
 						<div class="mt-1 text-xl font-black text-white">{formatBytes(storage.bios_bytes)}</div>
 					</div>
-					<div class="rounded-2xl border border-white/10 bg-[#101024] p-4">
+					<div class="rounded-2xl border border-white/10 bg-[#0b0b0e] p-4">
 						<div class="text-xs font-semibold text-slate-400">{t('settings.sqliteDb')}</div>
 						<div class="mt-1 text-xl font-black text-white">{formatBytes(storage.db_bytes)}</div>
 					</div>
@@ -1192,3 +1298,9 @@
 		</section>
 	{/if}
 </div>
+
+<ImportModal
+	bind:openModal={importOpen}
+	onClose={() => {}}
+	onImported={() => void loadStorage()}
+/>

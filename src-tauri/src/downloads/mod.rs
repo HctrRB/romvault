@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
-use reqwest::header::RANGE;
+use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::Client;
 use tauri::{AppHandle, Emitter};
 use tokio::fs::OpenOptions;
@@ -28,36 +28,114 @@ use crate::models::DownloadTask;
 use crate::sources::ranking::{friendly_source_name, SourceSpeedTracker};
 use crate::verify::organizer::verify_and_organize_rom;
 
-/// Gestor de cola de descargas asíncrono con límite de concurrencia, resume HTTP, reintentos y soporte `aria2c`.
+/// Tiempo máximo de espera hasta recibir cabeceras / primer byte cuando `downloaded == 0` (TTFB stall).
+const TTFB_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Tiempo máximo de espera por chunk una vez que la descarga está fluyendo.
+const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(55);
+
+/// Crea un `reqwest::Client` dedicado exclusivamente a descargas de archivos grandes (ISOs, CHDs, 3DS, PS2):
+/// SIN timeout global de petición (para no cortar jamás descargas de varios minutos),
+/// con `connect_timeout(15s)`, `read_timeout(60s)` y `tcp_keepalive(30s)`.
+pub fn build_download_http_client() -> Client {
+    Client::builder()
+        .user_agent("ROMVault/0.4.6 (Linux; Wayland)")
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_max_idle_per_host(8)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .unwrap_or_default()
+}
+
+/// Parsea `Content-Range: bytes <start>-<end>/<total>` devolviendo `(start, total_opt)`.
+pub fn parse_content_range_header(val: &str) -> Option<(u64, Option<u64>)> {
+    let rest = val.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, _end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        total_part.trim().parse::<u64>().ok()
+    };
+    Some((start, total))
+}
+
+/// Clasifica si un error de descarga es permanente (debe cambiar de espejo de inmediato)
+/// frente a transitorio (corte de red, EOF, 429/503, timeout tras >0 bytes -> reanudar con `Range` en el mismo espejo).
+pub fn is_permanent_download_error(err_msg: &str) -> bool {
+    let low = err_msg.to_lowercase();
+    low.contains("http 401")
+        || low.contains("http 403")
+        || low.contains("http 404")
+        || low.contains("http 410")
+        || low.contains("restringido")
+        || low.contains("página html")
+        || low.contains("pagina html")
+        || low.contains("no se encontró espejo")
+        || low.contains("no se encontró mediaid")
+        || low.contains("no se encontró token")
+        || low.contains("no se encontró url directa")
+        || low.contains("url retrostic:// inválida")
+        || low.contains("aria2c no está disponible")
+        || low.contains("no se pudieron resolver metadatos")
+        || low.contains("sin peers activos")
+}
+
+/// Gestor de cola de descargas asíncrono con límite de concurrencia, resume HTTP `Range` real
+/// sobre el mismo espejo, reintentos progresivos y soporte `aria2c` con fallback automático a HTTP.
 #[derive(Clone)]
 pub struct DownloadManager {
     db: Database,
-    client: Client,
+    /// Cliente HTTP SIN timeout global, dedicado a streaming de archivos grandes.
+    download_client: Client,
+    /// Cliente HTTP corto (15s) para búsquedas de espejos y enriquecimiento de metadatos.
+    meta_client: Client,
     semaphore: Arc<Semaphore>,
     cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl DownloadManager {
     pub fn new(db: Database, max_concurrent: usize) -> Self {
-        let client = Client::builder()
-            .user_agent("ROMVault/0.3 (Linux; CachyOS)")
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(35))
+        let dl_client = build_download_http_client();
+        let meta_client = Client::builder()
+            .user_agent("ROMVault/0.4.6 (Linux; Wayland)")
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
             .pool_max_idle_per_host(8)
-            .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .unwrap_or_default();
-        Self::with_client(db, client, max_concurrent)
+        Self::with_clients(db, dl_client, meta_client, max_concurrent)
     }
 
-    pub fn with_client(db: Database, client: Client, max_concurrent: usize) -> Self {
+    pub fn with_client(db: Database, meta_client: Client, max_concurrent: usize) -> Self {
+        Self::with_clients(db, build_download_http_client(), meta_client, max_concurrent)
+    }
+
+    pub fn with_clients(
+        db: Database,
+        download_client: Client,
+        meta_client: Client,
+        max_concurrent: usize,
+    ) -> Self {
         let _ = db.with_conn(recover_orphaned_downloads);
         SourceSpeedTracker::load_from_db(&db);
         Self {
             db,
-            client,
+            download_client,
+            meta_client,
             semaphore: Arc::new(Semaphore::new(max_concurrent.clamp(1, 6))),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Señaliza cancelación a todos los workers activos (p. ej. al cerrar ROMVault para no dejar `aria2c` huérfanos).
+    pub fn cancel_all(&self) {
+        if let Ok(map) = self.cancel_flags.lock() {
+            for flag in map.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -145,12 +223,23 @@ impl DownloadManager {
             .with_conn(|conn| create_download_task(conn, &rom, &target_url))?;
 
         self.emit_task(&app, "download-progress", &task.id);
-        self.spawn_worker(app, config, task.id.clone(), rom.torrent_path.clone(), rom.torrent_file_index);
+        self.spawn_worker(
+            app,
+            config,
+            task.id.clone(),
+            rom.torrent_path.clone(),
+            rom.torrent_file_index,
+        );
         Ok(task)
     }
 
     pub fn pause(&self, app: &AppHandle, download_id: &str) -> Result<()> {
-        if let Some(flag) = self.cancel_flags.lock().ok().and_then(|m| m.get(download_id).cloned()) {
+        if let Some(flag) = self
+            .cancel_flags
+            .lock()
+            .ok()
+            .and_then(|m| m.get(download_id).cloned())
+        {
             flag.store(true, Ordering::Relaxed);
         }
         self.db.with_conn(|conn| {
@@ -174,7 +263,12 @@ impl DownloadManager {
     }
 
     pub fn cancel(&self, app: &AppHandle, config: &AppConfig, download_id: &str) -> Result<()> {
-        if let Some(flag) = self.cancel_flags.lock().ok().and_then(|m| m.get(download_id).cloned()) {
+        if let Some(flag) = self
+            .cancel_flags
+            .lock()
+            .ok()
+            .and_then(|m| m.get(download_id).cloned())
+        {
             flag.store(true, Ordering::Relaxed);
         }
         let part_to_remove = self.db.with_conn(|conn| {
@@ -182,7 +276,7 @@ impl DownloadManager {
                 update_download_progress(
                     conn,
                     download_id,
-                    t.downloaded_bytes,
+                    0,
                     t.total_bytes,
                     0,
                     None,
@@ -201,7 +295,10 @@ impl DownloadManager {
         })?;
         if let Some(p) = part_to_remove {
             if p.exists() {
-                let _ = std::fs::remove_file(p);
+                let _ = std::fs::remove_file(&p);
+            }
+            if let Some(dir) = p.parent() {
+                let _ = aria2::cleanup_aria2_control_files(dir);
             }
         }
         self.emit_task(app, "download-progress", download_id);
@@ -233,7 +330,13 @@ impl DownloadManager {
             Ok(())
         })?;
 
-        self.spawn_worker(app, config, task.id.clone(), rom.torrent_path, rom.torrent_file_index);
+        self.spawn_worker(
+            app,
+            config,
+            task.id.clone(),
+            rom.torrent_path,
+            rom.torrent_file_index,
+        );
         self.db
             .with_conn(|conn| get_download_by_id(conn, download_id))?
             .ok_or_else(|| anyhow!("No se pudo recuperar la descarga"))
@@ -266,7 +369,13 @@ impl DownloadManager {
         })?;
         self.emit_task(&app, "download-progress", download_id);
 
-        self.spawn_worker(app, config, task.id.clone(), rom.torrent_path, rom.torrent_file_index);
+        self.spawn_worker(
+            app,
+            config,
+            task.id.clone(),
+            rom.torrent_path,
+            rom.torrent_file_index,
+        );
         self.db
             .with_conn(|conn| get_download_by_id(conn, download_id))?
             .ok_or_else(|| anyhow!("No se pudo recuperar la descarga"))
@@ -295,10 +404,19 @@ impl DownloadManager {
         tauri::async_runtime::spawn(async move {
             let _permit = manager.semaphore.acquire().await.ok();
             if cancel_flag.load(Ordering::Relaxed) {
+                if let Ok(mut map) = manager.cancel_flags.lock() {
+                    map.remove(&download_id);
+                }
                 return;
             }
 
-            let Ok(Some(task)) = manager.db.with_conn(|conn| get_download_by_id(conn, &download_id)) else {
+            let Ok(Some(task)) = manager
+                .db
+                .with_conn(|conn| get_download_by_id(conn, &download_id))
+            else {
+                if let Ok(mut map) = manager.cancel_flags.lock() {
+                    map.remove(&download_id);
+                }
                 return;
             };
 
@@ -341,6 +459,12 @@ impl DownloadManager {
                 })
                 .collect();
 
+            // Si aria2c no está disponible, priorizar espejos HTTP directos antes de los torrent/magnet
+            let has_aria2 = aria2::find_aria2c(&config.downloads.aria2_path).is_some();
+            if !has_aria2 {
+                queue.sort_by_key(|c| i32::from(c.torrent_path.is_some()));
+            }
+
             if queue.is_empty() {
                 queue.push(MirrorCandidate {
                     source: task.source.clone(),
@@ -355,11 +479,19 @@ impl DownloadManager {
             let mut tried_live_fallback = false;
             let mut last_error: Option<anyhow::Error> = None;
             let mut completed_ok = false;
+            let mut active_part_path: Option<PathBuf> = None;
 
             while !completed_ok {
                 let candidate = if !queue.is_empty() {
                     let c = queue.remove(0);
                     if !tried_urls.insert(c.url.clone()) {
+                        continue;
+                    }
+                    // Si no hay aria2c instalado, saltar candidatos torrent/magnet y pasar a HTTP sin bloquear la cola
+                    if c.torrent_path.is_some() && !has_aria2 {
+                        last_error = Some(anyhow!(
+                            "aria2c no está instalado; usando espejo HTTP alternativo"
+                        ));
                         continue;
                     }
                     c
@@ -383,11 +515,8 @@ impl DownloadManager {
                     });
                     manager.emit_task(&app, "download-progress", &download_id);
 
-                    let failed_ref = last_error
-                        .as_ref()
-                        .map(|_| task.url.as_str())
-                        .unwrap_or(task.url.as_str());
-                    if let Some((m_source, m_url)) = manager
+                    let failed_ref = task.url.as_str();
+                    if let Some((m_source, m_url, m_fname)) = manager
                         .find_mirror_url(&config, &task.console, &task.title, failed_ref, &tried_urls)
                         .await
                     {
@@ -397,7 +526,7 @@ impl DownloadManager {
                             url: m_url,
                             torrent_path: None,
                             torrent_file_index: None,
-                            file_name: task.file_name.clone(),
+                            file_name: m_fname,
                         }
                     } else {
                         break;
@@ -406,10 +535,26 @@ impl DownloadManager {
                     break;
                 };
 
-                let friendly = friendly_source_name(&candidate.source);
+                let safe_name = sanitize_dl_filename(&candidate.file_name);
+                let dest_path = dl_dir.join(&safe_name);
+                let part_path = dl_dir.join(format!("{safe_name}.part"));
+
+                // Al cambiar realmente a un espejo distinto, limpiar el .part anterior y resetear progreso
                 let is_fallback = tried_urls.len() > 1;
+                if is_fallback {
+                    if let Some(prev) = active_part_path.take() {
+                        let _ = std::fs::remove_file(prev);
+                    }
+                    let _ = std::fs::remove_file(&part_path);
+                }
+                active_part_path = Some(part_path.clone());
+
+                let existing_on_disk = std::fs::metadata(&part_path).map(|m| m.len() as i64).unwrap_or(0);
+                let friendly = friendly_source_name(&candidate.source);
                 let status_msg = if is_fallback {
-                    format!("Fallback automático: probando {friendly}…")
+                    format!("Espejo alternativo: {friendly}…")
+                } else if existing_on_disk > 0 {
+                    format!("Reanudando en {friendly}…")
                 } else {
                     format!("Conectando con {friendly}…")
                 };
@@ -419,8 +564,8 @@ impl DownloadManager {
                     update_download_progress(
                         conn,
                         &download_id,
-                        0,
-                        task.total_bytes,
+                        if is_fallback { 0 } else { existing_on_disk },
+                        if is_fallback { 0 } else { task.total_bytes },
                         0,
                         None,
                         "downloading",
@@ -430,10 +575,8 @@ impl DownloadManager {
                 });
                 manager.emit_task(&app, "download-progress", &download_id);
 
-                let safe_name = sanitize_dl_filename(&candidate.file_name);
-                let dest_path = dl_dir.join(&safe_name);
-                let part_path = dl_dir.join(format!("{safe_name}.part"));
-                let mirror_max_retries = 2usize;
+                // Mínimo 4 reintentos con Range sobre el mismo espejo antes de considerar fallback
+                let mirror_max_retries = (config.downloads.max_retries as usize).clamp(4, 8);
                 let mut attempt = 0usize;
                 let mut mirror_succeeded = false;
 
@@ -452,7 +595,10 @@ impl DownloadManager {
                                 cancel_flag.clone(),
                             )
                             .await
-                            .map(|_| find_downloaded_file(&dl_dir, &safe_name).unwrap_or_else(|| dest_path.clone()))
+                            .map(|_| {
+                                find_downloaded_file(&dl_dir, &safe_name)
+                                    .unwrap_or_else(|| dest_path.clone())
+                            })
                     } else {
                         manager
                             .run_http_download(
@@ -475,7 +621,10 @@ impl DownloadManager {
                             let console_norm = task.console.clone();
                             let rf_clone = raw_final_file.clone();
                             let final_file = tokio::task::spawn_blocking(move || {
-                                crate::verify::organizer::normalize_rom_archive_on_disk(&console_norm, &rf_clone)
+                                crate::verify::organizer::normalize_rom_archive_on_disk(
+                                    &console_norm,
+                                    &rf_clone,
+                                )
                             })
                             .await
                             .ok()
@@ -514,7 +663,7 @@ impl DownloadManager {
                             });
                             manager.emit_task(&app, "download-progress", &download_id);
 
-                            // Verificación automática + renombrado + organización
+                            // Verificación automática + renombrado + organización (+ .m3u multidisco si aplica)
                             let mut saved_path_str = final_file.to_string_lossy().to_string();
                             let mut verified_ok = false;
                             if config.downloads.verify_after_download {
@@ -533,7 +682,10 @@ impl DownloadManager {
                                         }
                                     }
                                     Err(e) => {
-                                        tracing::warn!("Error verificando ROM {}: {e}", task.rom_id);
+                                        tracing::warn!(
+                                            "Error verificando ROM {}: {e}",
+                                            task.rom_id
+                                        );
                                     }
                                 }
                             }
@@ -560,9 +712,9 @@ impl DownloadManager {
                                 });
                             }
 
-                            // Metadatos y portada en caché local (reutilizando pool HTTP/2 compartido)
+                            // Metadatos y portada en caché local (usando cliente rápido de metadatos)
                             let _ = enrich_rom_metadata_with_client(
-                                &manager.client,
+                                &manager.meta_client,
                                 &manager.db,
                                 &config,
                                 &task.rom_id,
@@ -594,21 +746,38 @@ impl DownloadManager {
                                 break;
                             }
                             let err_str = e.to_string();
-                            let err_low = err_str.to_lowercase();
-                            let is_permanent = err_low.contains("403")
-                                || err_low.contains("404")
-                                || err_low.contains("restringido")
-                                || err_low.contains("html")
-                                || err_low.contains("no se encontró espejo");
+                            let is_permanent = is_permanent_download_error(&err_str);
+                            let partial_bytes = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                            let is_ttfb_stall = partial_bytes == 0
+                                && (err_str.contains("TTFB")
+                                    || err_str.contains("sin primer byte")
+                                    || err_str.contains("timed out"));
 
                             last_error = Some(e);
 
-                            if !is_permanent && attempt < mirror_max_retries && candidate.torrent_path.is_none() {
+                            // Solo reintentar en el mismo espejo si no es error permanente ni TTFB stall repetido al 0%
+                            let should_retry_same_mirror = !is_permanent
+                                && candidate.torrent_path.is_none()
+                                && attempt < mirror_max_retries
+                                && !(is_ttfb_stall && attempt >= 2);
+
+                            if should_retry_same_mirror {
+                                let backoff_secs = (1u64 << (attempt - 1).min(3)).min(8);
                                 let _ = manager.db.with_conn(|conn| {
                                     increment_download_retry(conn, &download_id)?;
                                     let t = get_download_by_id(conn, &download_id)?;
-                                    let (dl_b, tot_b) =
-                                        t.map(|x| (x.downloaded_bytes, x.total_bytes)).unwrap_or((0, 0));
+                                    let (dl_b, tot_b) = t
+                                        .map(|x| (x.downloaded_bytes.max(partial_bytes as i64), x.total_bytes))
+                                        .unwrap_or((partial_bytes as i64, 0));
+                                    let msg = if partial_bytes > 0 {
+                                        format!(
+                                            "Reanudando en {friendly} ({attempt}/{mirror_max_retries})…"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Reintentando {friendly} ({attempt}/{mirror_max_retries})…"
+                                        )
+                                    };
                                     update_download_progress(
                                         conn,
                                         &download_id,
@@ -617,12 +786,12 @@ impl DownloadManager {
                                         0,
                                         None,
                                         "downloading",
-                                        Some(&format!("Reintento rápido en {friendly} ({attempt}/{mirror_max_retries})…")),
+                                        Some(&msg),
                                     )?;
                                     Ok(())
                                 });
                                 manager.emit_task(&app, "download-progress", &download_id);
-                                tokio::time::sleep(Duration::from_millis(800)).await;
+                                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                                 continue;
                             }
                             break;
@@ -633,6 +802,7 @@ impl DownloadManager {
                 if !mirror_succeeded && !cancel_flag.load(Ordering::Relaxed) {
                     SourceSpeedTracker::record_failure(&manager.db, &candidate.source);
                     let _ = std::fs::remove_file(&part_path);
+                    let _ = aria2::cleanup_aria2_control_files(&dl_dir);
                 }
             }
 
@@ -707,7 +877,9 @@ impl DownloadManager {
         .await
     }
 
-    /// Busca un espejo directo alternativo en orden rápido: JSON Feeds (FC2) -> Retrostic CDN -> Vimm's Lair -> Archive.org.
+    /// Busca un espejo directo alternativo VERIFICADO (coincidencia exacta de consola + juego)
+    /// en orden rápido: JSON Feeds (FC2) -> Retrostic CDN -> Vimm's Lair -> Archive.org.
+    /// Nunca devuelve un juego distinto ni un recopilatorio/demo no solicitado.
     async fn find_mirror_url(
         &self,
         config: &AppConfig,
@@ -715,55 +887,56 @@ impl DownloadManager {
         title: &str,
         failed_url: &str,
         skip_urls: &HashSet<String>,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, String, String)> {
         use crate::sources::RomSource;
         let q = crate::models::SearchQuery {
             text: title.to_string(),
             console: Some(console.to_string()),
-            limit: Some(5),
+            limit: Some(25),
             ..Default::default()
+        };
+
+        let pick_verified = |hits: Vec<crate::models::RemoteRom>, prefix: &str| -> Option<(String, String)> {
+            hits.into_iter()
+                .filter(|r| is_verified_mirror_match(console, title, r))
+                .find_map(|r| {
+                    let u = r.download_url?;
+                    if u.starts_with(prefix) && u != failed_url && !skip_urls.contains(&u) {
+                        Some((u, r.file_name))
+                    } else {
+                        None
+                    }
+                })
         };
 
         // 1. JSON Feeds (incluye fightcade.download desde FC2 JSON)
         let jf = crate::sources::json_feed::JsonFeedSource::with_client(
-            self.client.clone(),
+            self.meta_client.clone(),
             self.db.clone(),
             config,
         );
         if let Ok(Ok(hits)) = tokio::time::timeout(Duration::from_secs(6), jf.search(&q)).await {
-            if let Some(u) = hits
-                .into_iter()
-                .filter_map(|r| r.download_url)
-                .find(|u| u.starts_with("https://") && u != failed_url && !skip_urls.contains(u))
-            {
-                return Some(("json_feeds".to_string(), u));
+            if let Some((u, fname)) = pick_verified(hits, "https://") {
+                return Some(("json_feeds".to_string(), u, fname));
             }
         }
 
-        // 2. Retrostic CDN (descarga directa ZIP sin CAPTCHA)
+        // 2. Retrostic CDN (descarga directa ZIP/7z sin CAPTCHA)
         if config.sources.enable_retrostic {
-            let retro = crate::sources::retrostic::RetrosticSource::new(self.client.clone());
+            let retro = crate::sources::retrostic::RetrosticSource::new(self.meta_client.clone());
             if let Ok(Ok(hits)) = tokio::time::timeout(Duration::from_secs(6), retro.search(&q)).await {
-                if let Some(ru) = hits
-                    .into_iter()
-                    .filter_map(|r| r.download_url)
-                    .find(|u| u.starts_with("retrostic://") && u != failed_url && !skip_urls.contains(u))
-                {
-                    return Some(("retrostic".to_string(), ru));
+                if let Some((ru, fname)) = pick_verified(hits, "retrostic://") {
+                    return Some(("retrostic".to_string(), ru, fname));
                 }
             }
         }
 
         // 3. Vimm's Lair
         if config.sources.enable_vimm {
-            let vimm = crate::sources::vimm::VimmSource::new(self.client.clone());
+            let vimm = crate::sources::vimm::VimmSource::new(self.meta_client.clone());
             if let Ok(Ok(hits)) = tokio::time::timeout(Duration::from_secs(6), vimm.search(&q)).await {
-                if let Some(vid) = hits
-                    .into_iter()
-                    .filter_map(|r| r.download_url)
-                    .find(|u| u.starts_with("vimm://vault/") && u != failed_url && !skip_urls.contains(u))
-                {
-                    return Some(("vimm".to_string(), vid));
+                if let Some((vid, fname)) = pick_verified(hits, "vimm://vault/") {
+                    return Some(("vimm".to_string(), vid, fname));
                 }
             }
         }
@@ -771,18 +944,14 @@ impl DownloadManager {
         // 4. Otra colección de Archive.org distinta a la URL fallida
         if config.sources.enable_archive_org {
             let ia = crate::sources::archive_org::ArchiveOrgSource::with_shared(
-                self.client.clone(),
+                self.meta_client.clone(),
                 self.db.clone(),
                 config,
                 crate::sources::archive_org::new_memory_cache(),
             );
             if let Ok(Ok(hits)) = tokio::time::timeout(Duration::from_secs(6), ia.search(&q)).await {
-                if let Some(u) = hits
-                    .into_iter()
-                    .filter_map(|r| r.download_url)
-                    .find(|u| u.starts_with("https://") && u != failed_url && !skip_urls.contains(u))
-                {
-                    return Some(("archive_org".to_string(), u));
+                if let Some((u, fname)) = pick_verified(hits, "https://") {
+                    return Some(("archive_org".to_string(), u, fname));
                 }
             }
         }
@@ -790,7 +959,8 @@ impl DownloadManager {
         None
     }
 
-    /// Descarga HTTP/S3 (con resolución automática para `retrostic://`, `vimm://`, `wowroms://`, `romsfun://` y `webretro://`) y resume `Range`.
+    /// Descarga HTTP/S3 (con resolución automática para `retrostic://`, `vimm://`, `wowroms://`, `romsfun://` y `webretro://`)
+    /// usando `download_client` (sin timeout total) y reanudación `Range`.
     #[allow(clippy::too_many_arguments)]
     async fn run_http_download(
         &self,
@@ -804,58 +974,64 @@ impl DownloadManager {
         dest_path: &PathBuf,
         cancel_flag: Arc<AtomicBool>,
     ) -> Result<()> {
-        let (resolved_url, referer): (String, Option<String>) = if let Some(rest) =
-            url.strip_prefix("retrostic://")
-        {
-            let (slug, rom_slug) = rest
-                .split_once('/')
-                .ok_or_else(|| anyhow!("URL retrostic:// inválida: {url}"))?;
-            let (u, ref_url) = crate::sources::retrostic::RetrosticSource::resolve_download(
-                &self.client,
-                slug,
-                rom_slug,
-            )
-            .await?;
-            (u, Some(ref_url))
-        } else if let Some(vault_id) = url.strip_prefix("vimm://vault/") {
-            let (u, ref_url) = crate::sources::vimm::VimmSource::resolve_download(&self.client, vault_id).await?;
-            (u, Some(ref_url))
-        } else if url.starts_with("wowroms://")
-            || url.starts_with("webretro://")
-            || url.starts_with("romsfun://")
-        {
-            let label = if url.starts_with("webretro://") {
-                "WebRetro"
-            } else if url.starts_with("romsfun://") {
-                "RomsFun"
-            } else {
-                "WowROMs"
-            };
-            let empty = HashSet::new();
-            let (_, mirror) = self
-                .find_mirror_url(config, console, title, url, &empty)
-                .await
-                .ok_or_else(|| anyhow!("No se encontró espejo directo para '{title}' desde {label}."))?;
-            if let Some(rest) = mirror.strip_prefix("retrostic://") {
+        let (resolved_url, referer): (String, Option<String>) =
+            if let Some(rest) = url.strip_prefix("retrostic://") {
                 let (slug, rom_slug) = rest
                     .split_once('/')
-                    .ok_or_else(|| anyhow!("URL retrostic:// inválida: {mirror}"))?;
+                    .ok_or_else(|| anyhow!("URL retrostic:// inválida: {url}"))?;
                 let (u, ref_url) = crate::sources::retrostic::RetrosticSource::resolve_download(
-                    &self.client,
+                    &self.meta_client,
                     slug,
                     rom_slug,
                 )
                 .await?;
                 (u, Some(ref_url))
-            } else if let Some(vid) = mirror.strip_prefix("vimm://vault/") {
-                let (u, ref_url) = crate::sources::vimm::VimmSource::resolve_download(&self.client, vid).await?;
+            } else if let Some(vault_id) = url.strip_prefix("vimm://vault/") {
+                let (u, ref_url) =
+                    crate::sources::vimm::VimmSource::resolve_download(&self.meta_client, vault_id)
+                        .await?;
                 (u, Some(ref_url))
+            } else if url.starts_with("wowroms://")
+                || url.starts_with("webretro://")
+                || url.starts_with("romsfun://")
+            {
+                let label = if url.starts_with("webretro://") {
+                    "WebRetro"
+                } else if url.starts_with("romsfun://") {
+                    "RomsFun"
+                } else {
+                    "WowROMs"
+                };
+                let empty = HashSet::new();
+                let (_, mirror, _) = self
+                    .find_mirror_url(config, console, title, url, &empty)
+                    .await
+                    .ok_or_else(|| {
+                        anyhow!("No se encontró espejo verificado para '{title}' desde {label}.")
+                    })?;
+                if let Some(rest) = mirror.strip_prefix("retrostic://") {
+                    let (slug, rom_slug) = rest
+                        .split_once('/')
+                        .ok_or_else(|| anyhow!("URL retrostic:// inválida: {mirror}"))?;
+                    let (u, ref_url) =
+                        crate::sources::retrostic::RetrosticSource::resolve_download(
+                            &self.meta_client,
+                            slug,
+                            rom_slug,
+                        )
+                        .await?;
+                    (u, Some(ref_url))
+                } else if let Some(vid) = mirror.strip_prefix("vimm://vault/") {
+                    let (u, ref_url) =
+                        crate::sources::vimm::VimmSource::resolve_download(&self.meta_client, vid)
+                            .await?;
+                    (u, Some(ref_url))
+                } else {
+                    (mirror, None)
+                }
             } else {
-                (mirror, None)
-            }
-        } else {
-            (url.to_string(), None)
-        };
+                (url.to_string(), None)
+            };
 
         self.execute_with_emit(
             app,
@@ -886,7 +1062,7 @@ impl DownloadManager {
         let manager = self.clone();
 
         execute_http_download_with_resume_and_referer(
-            &self.client,
+            &self.download_client,
             url,
             referer,
             part_path,
@@ -937,7 +1113,9 @@ where
     .await
 }
 
-/// Igual que `execute_http_download_with_resume`, aceptando cabecera `Referer` opcional (para Vimm's Lair).
+/// Igual que `execute_http_download_with_resume`, aceptando cabecera `Referer` opcional (para Vimm's Lair / Retrostic).
+/// Valida `206 Partial Content` + `Content-Range`, aplica timeout TTFB (20s) al 0% y detecta EOF truncado
+/// preservando `.part` para reanudar sin reiniciar desde 0%.
 pub async fn execute_http_download_with_resume_and_referer<F>(
     client: &Client,
     url: &str,
@@ -972,7 +1150,10 @@ where
         req = req.header(RANGE, format!("bytes={existing_bytes}-"));
     }
 
-    let resp = req.send().await?;
+    let resp = tokio::time::timeout(TTFB_STALL_TIMEOUT, req.send())
+        .await
+        .map_err(|_| anyhow!("TTFB agotado (20s sin respuesta inicial del servidor)"))??;
+
     let status = resp.status();
     let content_type = resp
         .headers()
@@ -988,7 +1169,6 @@ where
     }
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         if existing_bytes > 0 {
-            // El archivo .part ya está completo
             if std::fs::rename(part_path, dest_path).is_err() {
                 std::fs::copy(part_path, dest_path)?;
                 let _ = std::fs::remove_file(part_path);
@@ -1010,12 +1190,32 @@ where
         ));
     }
 
-    let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT && existing_bytes > 0;
+    // Validar estrictamente 206 Partial Content y Content-Range antes de hacer append
+    let content_range = resp
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_header);
+
+    let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT
+        && existing_bytes > 0
+        && content_range
+            .map(|(start, _)| start == existing_bytes)
+            .unwrap_or(true);
+
     let mut downloaded = if resumed { existing_bytes } else { 0u64 };
 
     let content_len = resp.content_length().unwrap_or(0);
     let total = if resumed {
-        existing_bytes + content_len
+        content_range
+            .and_then(|(_, tot)| tot)
+            .unwrap_or_else(|| {
+                if content_len > 0 {
+                    existing_bytes + content_len
+                } else {
+                    0
+                }
+            })
     } else {
         content_len
     };
@@ -1037,15 +1237,29 @@ where
     let mut last_tick = Instant::now();
     let mut bytes_since_tick = 0u64;
     let mut smooth_speed = 0.0f64;
+    let mut got_first_chunk = downloaded > 0;
 
     loop {
-        let next_item = match tokio::time::timeout(Duration::from_secs(35), stream.next()).await {
+        let wait_limit = if got_first_chunk {
+            STREAM_CHUNK_TIMEOUT
+        } else {
+            TTFB_STALL_TIMEOUT
+        };
+
+        let next_item = match tokio::time::timeout(wait_limit, stream.next()).await {
             Ok(Some(item)) => item,
             Ok(None) => break,
             Err(_) => {
                 let _ = file.flush().await;
+                if !got_first_chunk {
+                    return Err(anyhow!(
+                        "TTFB agotado (20s sin primer byte de datos del servidor)"
+                    ));
+                }
                 return Err(anyhow!(
-                    "Tiempo de espera agotado recibiendo datos del servidor (35s sin respuesta)"
+                    "Pausa prolongada del servidor ({}s sin nuevos datos; progreso preservado en {} bytes)",
+                    STREAM_CHUNK_TIMEOUT.as_secs(),
+                    downloaded
                 ));
             }
         };
@@ -1055,7 +1269,16 @@ where
             return Err(anyhow!("Descarga pausada o cancelada"));
         }
 
-        let chunk = next_item?;
+        let chunk = match next_item {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = file.flush().await;
+                return Err(anyhow!(
+                    "Corte de red durante la descarga en {downloaded} bytes: {e}"
+                ));
+            }
+        };
+
         if downloaded == 0 && looks_like_html_bytes(&chunk) {
             drop(file);
             let _ = std::fs::remove_file(part_path);
@@ -1066,6 +1289,9 @@ where
 
         file.write_all(&chunk).await?;
         let len = chunk.len() as u64;
+        if len > 0 {
+            got_first_chunk = true;
+        }
         downloaded += len;
         bytes_since_tick += len;
 
@@ -1096,6 +1322,14 @@ where
     if downloaded == 0 {
         let _ = std::fs::remove_file(part_path);
         return Err(anyhow!("La descarga devolvió 0 bytes desde {url}"));
+    }
+
+    // Detectar EOF prematuro: NO borrar .part y devolver error transitorio para reanudar con Range
+    if total > 0 && downloaded < total {
+        on_progress(downloaded, total, 0, None);
+        return Err(anyhow!(
+            "EOF inesperado antes de completar ({downloaded}/{total} bytes); listo para reanudar con Range"
+        ));
     }
 
     if std::fs::rename(part_path, dest_path).is_err() {
@@ -1182,4 +1416,236 @@ fn find_downloaded_file_inner(dir: &PathBuf, target_name: &str, depth: usize) ->
         }
     }
     None
+}
+
+/// Normaliza un título para verificación estricta de espejos:
+/// elimina etiquetas de región/idioma, números de serie (SCUS/SCES/SLUS...), `ISO`/`ROM`,
+/// acentos, puntuación, artículo inicial `"the "` y unifica números romanos (`ii` -> `2`, etc.).
+pub fn canonical_mirror_key(title: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE_SERIAL: OnceLock<Regex> = OnceLock::new();
+    let re_serial = RE_SERIAL.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:SCUS|SCES|SLUS|SLES|SLPS|SLPM|SCPS|PBPX|NTSC-U|NTSC-J|NTSC|PAL)[-\s]?\d*\b|\b(?:ISO|ROM|CHD)\b")
+            .expect("regex mirror serial válida")
+    });
+
+    let parsed = crate::consoles::parse_rom_filename(title);
+    let stripped = re_serial.replace_all(&parsed.clean_title, " ");
+    let base = crate::metadata::libretro_thumbs::normalize_match_key(&stripped);
+    let mut tokens: Vec<&str> = base.split_whitespace().collect();
+    if tokens.first().copied() == Some("the") && tokens.len() > 1 {
+        tokens.remove(0);
+    }
+    tokens
+        .into_iter()
+        .map(|tok| match tok {
+            "ii" => "2",
+            "iii" => "3",
+            "iv" => "4",
+            "vi" => "6",
+            "vii" => "7",
+            "viii" => "8",
+            "ix" => "9",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn looks_like_bundle_or_demo(raw: &str) -> bool {
+    let low = raw.to_lowercase();
+    low.contains("demo")
+        || low.contains("beta")
+        || low.contains("proto")
+        || low.contains("sample")
+        || low.contains("2 in 1")
+        || low.contains("2-in-1")
+        || low.contains("2in1")
+        || low.contains("superpack")
+        || low.contains("double pack")
+        || low.contains(" + ")
+}
+
+/// Verifica estrictamente que un espejo candidato corresponde EXACTAMENTE al juego y consola pedidos.
+/// Evita cualquier descarga cruzada (p. ej. bajar Crash Bandicoot al pedir Spyro o un recopilatorio/secuela).
+pub fn is_verified_mirror_match(
+    target_console: &str,
+    target_title: &str,
+    candidate: &crate::models::RemoteRom,
+) -> bool {
+    if !candidate.console.eq_ignore_ascii_case(target_console) {
+        return false;
+    }
+
+    let target_is_special = looks_like_bundle_or_demo(target_title) || target_title.contains('&');
+    let cand_raw = format!("{} {}", candidate.clean_title, candidate.title);
+    if !target_is_special
+        && (looks_like_bundle_or_demo(&cand_raw) || candidate.clean_title.contains(" & "))
+    {
+        return false;
+    }
+
+    let target_key = canonical_mirror_key(target_title);
+    if target_key.is_empty() {
+        return false;
+    }
+    let cand_key = canonical_mirror_key(&candidate.clean_title);
+    if cand_key == target_key {
+        return true;
+    }
+    let cand_title_key = canonical_mirror_key(&candidate.title);
+    cand_title_key == target_key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::RemoteRom;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn fake_remote(console: &str, clean_title: &str, title: &str) -> RemoteRom {
+        RemoteRom {
+            source: "retrostic".into(),
+            source_id: "id".into(),
+            console: console.into(),
+            title: title.into(),
+            clean_title: clean_title.into(),
+            file_name: format!("{clean_title}.zip"),
+            file_size: 0,
+            region: Some("USA".into()),
+            language: Some("En".into()),
+            year: None,
+            genre: None,
+            download_url: Some("retrostic://ps-1/test".into()),
+            torrent_path: None,
+            torrent_file_index: None,
+            crc32: None,
+            md5: None,
+            sha1: None,
+            boxart_url: None,
+            screenshot_url: None,
+        }
+    }
+
+    #[test]
+    fn espejo_verificado_acepta_exacto_y_rechaza_juegos_cruzados() {
+        let exact = fake_remote(
+            "ps1",
+            "Spyro: Year of the Dragon",
+            "Spyro: Year of the Dragon (Europe) ISO SCES-02835",
+        );
+        assert!(is_verified_mirror_match("ps1", "Spyro - Year of the Dragon", &exact));
+
+        let crash = fake_remote("ps1", "Crash Bandicoot", "Crash Bandicoot (U) ISO SCUS-94900");
+        assert!(!is_verified_mirror_match("ps1", "Spyro - Year of the Dragon", &crash));
+
+        let bundle = fake_remote(
+            "ps1",
+            "Crash Bash & Spyro: Year of the Dragon",
+            "Crash Bash & Spyro: Year of the Dragon",
+        );
+        assert!(!is_verified_mirror_match("ps1", "Spyro - Year of the Dragon", &bundle));
+
+        let sequel = fake_remote("ps1", "Spyro 2: Gateway to Glimmer", "Spyro 2: Gateway to Glimmer");
+        assert!(!is_verified_mirror_match("ps1", "Spyro - Year of the Dragon", &sequel));
+
+        let wrong_console = fake_remote("gba", "Spyro - Year of the Dragon", "Spyro - Year of the Dragon");
+        assert!(!is_verified_mirror_match("ps1", "Spyro - Year of the Dragon", &wrong_console));
+
+        let roman = fake_remote("ps1", "Resident Evil II", "Resident Evil II (USA)");
+        assert!(is_verified_mirror_match("ps1", "Resident Evil 2", &roman));
+    }
+
+    #[test]
+    fn parsea_content_range_y_clasifica_errores() {
+        assert_eq!(
+            parse_content_range_header("bytes 1024-4095/8192"),
+            Some((1024, Some(8192)))
+        );
+        assert_eq!(parse_content_range_header("bytes 0-99/*"), Some((0, None)));
+        assert!(is_permanent_download_error("Error HTTP 404 Not Found"));
+        assert!(is_permanent_download_error("El servidor devolvió una página HTML"));
+        assert!(!is_permanent_download_error(
+            "EOF inesperado antes de completar (500/1000 bytes)"
+        ));
+    }
+
+    #[tokio::test]
+    async fn reanuda_descarga_cortada_con_http_range_sin_reiniciar_a_cero() {
+        let payload: Vec<u8> = (0..16384u32).map(|i| (i % 251) as u8).collect();
+        let payload_srv = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // Servidor mock: 1ª petición corta a la mitad (8192 bytes); 2ª petición responde 206 Partial Content
+        let srv = tokio::spawn(async move {
+            for req_idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if req_idx == 0 {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&payload_srv[..8192]).await.unwrap();
+                    sock.shutdown().await.unwrap();
+                } else {
+                    assert!(req_str.contains("range: bytes=8192-") || req_str.contains("Range: bytes=8192-"));
+                    let rest = &payload_srv[8192..];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 8192-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len() - 1,
+                        payload_srv.len(),
+                        rest.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(rest).await.unwrap();
+                    sock.shutdown().await.unwrap();
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("game.iso.part");
+        let dest = dir.path().join("game.iso");
+        let url = format!("http://127.0.0.1:{port}/game.iso");
+        let client = build_download_http_client();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Primer intento se corta en 8192 bytes y preserva .part
+        let err1 = execute_http_download_with_resume(&client, &url, &part, &dest, cancel.clone(), |_, _, _, _| {})
+            .await
+            .unwrap_err();
+        assert!(!is_permanent_download_error(&err1.to_string()));
+        assert!(part.exists());
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 8192);
+
+        // Segundo intento reanuda desde 8192 con Range y completa los 16384 bytes exactos
+        let mut saw_resume_progress = false;
+        let final_bytes = execute_http_download_with_resume(
+            &client,
+            &url,
+            &part,
+            &dest,
+            cancel,
+            |dl, _tot, _, _| {
+                if dl >= 8192 {
+                    saw_resume_progress = true;
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        srv.await.unwrap();
+        assert!(saw_resume_progress);
+        assert_eq!(final_bytes, payload.len() as u64);
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
 }

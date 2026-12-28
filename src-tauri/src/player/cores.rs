@@ -135,6 +135,13 @@ pub fn native_core_for_console(
             engine_label: "PCSX-ReARMed GL (Integrado · HLE)",
             uses_hle_fallback: true,
         }),
+        "ps1" if crate::player::find_retail_ps1_bios(bios_dir).is_some() => Some(NativeCoreSpec {
+            console: "ps1",
+            core_id: "swanstation",
+            file_name: "swanstation_libretro.so",
+            engine_label: "SwanStation GL (Integrado · PGXP HD)",
+            uses_hle_fallback: false,
+        }),
         _ => None,
     }
 }
@@ -326,6 +333,56 @@ pub fn prepare_rom_for_native_core(console: &str, rom_path: &Path) -> Result<Pat
         return Err(anyhow!("Archivo ROM no encontrado: {}", rom_path.display()));
     }
 
+    // Si es una playlist .m3u multidisco que referencia discos comprimidos (.zip/.7z),
+    // descomprimir cada disco en la caché y generar un .m3u resuelto para cambio de disco nativo.
+    if rom_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u"))
+    {
+        if let Ok(content) = std::fs::read_to_string(rom_path) {
+            let base_dir = rom_path.parent().unwrap_or_else(|| Path::new("."));
+            let lines: Vec<String> = content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(String::from)
+                .collect();
+            let needs_unpack = lines.iter().any(|l| {
+                let low = l.to_lowercase();
+                low.ends_with(".zip") || low.ends_with(".7z")
+            });
+            if needs_unpack && !lines.is_empty() {
+                let mut resolved_lines = Vec::with_capacity(lines.len());
+                for rel in &lines {
+                    let disc_path = if Path::new(rel).is_absolute() {
+                        PathBuf::from(rel)
+                    } else {
+                        base_dir.join(rel)
+                    };
+                    if disc_path.exists() {
+                        let unpacked = prepare_rom_for_native_core(console, &disc_path)?;
+                        resolved_lines.push(unpacked.to_string_lossy().to_string());
+                    }
+                }
+                if !resolved_lines.is_empty() {
+                    let mut h = Sha1::new();
+                    h.update(rom_path.to_string_lossy().as_bytes());
+                    for rl in &resolved_lines {
+                        h.update(rl.as_bytes());
+                    }
+                    let key = hex::encode(h.finalize())[..16].to_string();
+                    let m3u_cache_dir = native_unpacked_cache_dir().join("m3u");
+                    std::fs::create_dir_all(&m3u_cache_dir)?;
+                    let resolved_m3u = m3u_cache_dir.join(format!("{console}_{key}.m3u"));
+                    std::fs::write(&resolved_m3u, resolved_lines.join("\n") + "\n")?;
+                    return Ok(resolved_m3u);
+                }
+            }
+        }
+        return Ok(rom_path.to_path_buf());
+    }
+
     let mut magic = [0u8; 6];
     let n = {
         let mut f = std::fs::File::open(rom_path)?;
@@ -394,21 +451,41 @@ pub fn prepare_rom_for_native_core(console: &str, rom_path: &Path) -> Result<Pat
             }
         }
     } else if is_7z {
-        let status = std::process::Command::new("7z")
-            .args(["x", "-y", &format!("-o{}", extract_dir.display())])
-            .arg(rom_path)
-            .output()
-            .context("Herramienta 7z no disponible para extraer archivo .7z")?;
-        if !status.status.success() {
-            return Err(anyhow!(
-                "Error extrayendo .7z: {}",
-                String::from_utf8_lossy(&status.stderr)
-            ));
-        }
+        extract_7z_native_with_fallback(rom_path, &extract_dir)?;
     }
 
     find_best_in_dir(&extract_dir)
         .ok_or_else(|| anyhow!("No se encontró ninguna imagen jugable de {console} dentro del archivo"))
+}
+
+/// Descomprime un archivo `.7z` de forma nativa en Rust puro (`sevenz-rust2`),
+/// sin requerir que el usuario tenga `7z` instalado en el sistema (con respaldo opcional a `7z` solo si falla).
+pub fn extract_7z_native_with_fallback(archive_path: &Path, dest_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest_dir)?;
+    match sevenz_rust2::decompress_file(archive_path, dest_dir) {
+        Ok(()) => Ok(()),
+        Err(native_err) => {
+            tracing::warn!(
+                "Descompresión .7z nativa falló ({native_err}), intentando respaldo con 7z del sistema"
+            );
+            let output = std::process::Command::new("7z")
+                .args(["x", "-y", &format!("-o{}", dest_dir.display())])
+                .arg(archive_path)
+                .output()
+                .with_context(|| {
+                    format!(
+                        "Error descomprimiendo .7z de forma nativa ({native_err}) y no se encontró 7z en PATH"
+                    )
+                })?;
+            if !output.status.success() {
+                return Err(anyhow!(
+                    "Error extrayendo .7z: nativo=({native_err}); 7z=({})",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -457,6 +534,21 @@ mod tests {
         let out = prepare_rom_for_native_core("dreamcast", &zip_path).unwrap();
         assert!(out.to_string_lossy().ends_with("game.gdi"));
         assert!(out.parent().unwrap().join("track01.bin").exists());
+        let _ = std::fs::remove_dir_all(out.parent().unwrap());
+    }
+
+    #[test]
+    fn extrae_7z_nativo_en_rust_sin_binario_externo() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("game.iso"), b"ISO9660-TEST-PAYLOAD-1234567890").unwrap();
+        let archive = dir.path().join("game.7z");
+        sevenz_rust2::compress_to_path(&src_dir, &archive).unwrap();
+
+        let out = prepare_rom_for_native_core("ps2", &archive).unwrap();
+        assert!(out.to_string_lossy().ends_with("game.iso"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"ISO9660-TEST-PAYLOAD-1234567890");
         let _ = std::fs::remove_dir_all(out.parent().unwrap());
     }
 }

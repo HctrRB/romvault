@@ -21,6 +21,7 @@ impl Database {
         let mut conn = Connection::open(path)?;
         schema::init_schema(&conn)?;
         let _ = queries::backfill_game_keys(&mut conn);
+        let _ = queries::recompute_all_game_keys(&mut conn);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -313,11 +314,39 @@ mod tests {
         assert_eq!(queries::compute_game_key("Pokémon Snap"), queries::compute_game_key("Pokemon Snap"));
         assert_eq!(
             queries::compute_game_key("1080 TenEighty Snowboarding [E"),
-            queries::compute_game_key("1080 TenEighty Snowboarding [U")
+            queries::compute_game_key("1080 Snowboarding")
         );
         assert_eq!(
             queries::compute_game_key("Pokemon Halcyon Emerald v0.2.1"),
             queries::compute_game_key("Pokemon Halcyon Emerald v0.2.3")
+        );
+        assert_eq!(
+            queries::compute_game_key("Crazy Taxi ISO"),
+            queries::compute_game_key("Crazy Taxi")
+        );
+        assert_eq!(
+            queries::compute_game_key("A Bug s Life"),
+            queries::compute_game_key("A Bug's Life")
+        );
+        assert_eq!(
+            queries::compute_game_key("Air Force Delta"),
+            queries::compute_game_key("AirForce Delta")
+        );
+        assert_eq!(
+            queries::compute_game_key("GOD OF WAR 2"),
+            queries::compute_game_key("God of War II")
+        );
+        assert_eq!(
+            queries::compute_game_key("Pokemon - Red Version"),
+            queries::compute_game_key("Pokemon - Version Rouge")
+        );
+        assert_eq!(
+            queries::compute_game_key("Pokemon - Edicion Oro"),
+            queries::compute_game_key("Pokemon - Gold Version")
+        );
+        assert_eq!(
+            queries::compute_game_key("7thSaga"),
+            queries::compute_game_key("The 7th Saga")
         );
     }
 

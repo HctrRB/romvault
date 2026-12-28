@@ -216,6 +216,81 @@ async fn search_wiki_lang(
     None
 }
 
+/// Consulta Wikipedia `pageimages` (EN/ES) para recuperar portada/imagen de respaldo gratuita (sin API key),
+/// filtrando iconos `.svg` y devolviendo solo imágenes válidas (`jpg`/`png`/`webp`).
+pub async fn lookup_wikipedia_cover(
+    client: &Client,
+    console: &str,
+    clean_title: &str,
+) -> Option<String> {
+    if clean_title.trim().len() < 3 {
+        return None;
+    }
+    let queries = [
+        format!("{clean_title} {}", console_hint_name(console)),
+        format!("{clean_title} video game"),
+    ];
+    for q in queries {
+        let search_url = format!(
+            "https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrlimit=3&gsrsearch={}&prop=pageimages|extracts&exintro=1&explaintext=1&exchars=240&piprop=original|thumbnail&pithumbsize=500&format=json",
+            urlencoding::encode(&q)
+        );
+        let resp = match client
+            .get(&search_url)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            _ => continue,
+        };
+        let json: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let Some(pages) = json
+            .get("query")
+            .and_then(|q| q.get("pages"))
+            .and_then(|p| p.as_object())
+        else {
+            continue;
+        };
+
+        for page in pages.values() {
+            let Some(page_title) = page.get("title").and_then(|t| t.as_str()) else {
+                continue;
+            };
+            if !title_matches_page(clean_title, page_title) {
+                continue;
+            }
+            let extract = page.get("extract").and_then(|e| e.as_str()).unwrap_or("");
+            if !looks_like_video_game(extract) {
+                continue;
+            }
+            let img_url = page
+                .get("thumbnail")
+                .and_then(|t| t.get("source"))
+                .and_then(|s| s.as_str())
+                .or_else(|| {
+                    page.get("original")
+                        .and_then(|o| o.get("source"))
+                        .and_then(|s| s.as_str())
+                });
+            if let Some(url) = img_url {
+                let low = url.to_lowercase();
+                if low.ends_with(".svg") || low.ends_with(".svg.png") || low.contains("commons-logo") {
+                    continue;
+                }
+                if crate::metadata::gametdb::verify_image_url_head(client, url).await {
+                    return Some(url.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Consulta Wikipedia en el idioma preferido (`"es"` o `"en"`) con respaldo automático al otro.
 pub async fn lookup_wikipedia(
     client: &Client,

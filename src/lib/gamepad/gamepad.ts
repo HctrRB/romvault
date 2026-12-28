@@ -124,6 +124,10 @@ function handleDirection(dir: '' | 'left' | 'right' | 'up' | 'down', now: number
 	}
 }
 
+function isPlayingRoute(): boolean {
+	return typeof window !== 'undefined' && window.location.pathname.startsWith('/play/');
+}
+
 function pollGamepad(now: number) {
 	const pads = navigator.getGamepads ? navigator.getGamepads() : [];
 	const pad = Array.from(pads).find((p) => p && p.connected) || null;
@@ -132,6 +136,13 @@ function pollGamepad(now: number) {
 		if (!gamepadState.connected || gamepadState.name !== pad.id) {
 			gamepadState.connected = true;
 			gamepadState.name = pad.id;
+		}
+
+		// Mientras se juega en /play/[id], el emulador tiene control exclusivo del mando
+		if (isPlayingRoute()) {
+			prevButtons = pad.buttons.map((b) => b.pressed);
+			rafId = requestAnimationFrame(pollGamepad);
+			return;
 		}
 
 		const btnPressed = (idx: number) => !!pad.buttons[idx]?.pressed;
@@ -195,6 +206,9 @@ function ensurePollingStarted() {
 }
 
 function handleKeydown(e: KeyboardEvent) {
+	// Mientras se juega en /play/[id], no interceptar teclas de juego ni atajos de navegación
+	if (isPlayingRoute()) return;
+
 	const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
 	const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
 

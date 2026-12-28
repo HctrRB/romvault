@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/schema.json",
   "productName": "ROMVault",
-  "version": "0.4.5",
+  "version": "0.5.0",
   "identifier": "io.romvault.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -19,7 +19,7 @@
         "minHeight": 640,
         "fullscreen": false,
         "center": true,
-        "backgroundColor": "#1a1a2e"
+        "backgroundColor": "#060608"
       }
     ],
     "security": {

@@ -5,20 +5,45 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
+use crate::consoles::parse_disc_info;
 use crate::metadata::libretro_thumbs::{normalize_match_key, strip_latin_diacritics};
 use crate::models::{
-    DownloadTask, LanguageOption, LibraryStats, PagedRomResults, RegionVariant, RemoteRom,
-    RomEntry, SearchQuery,
+    DiscOption, DownloadTask, LanguageOption, LibraryStats, PagedRomResults, RegionVariant,
+    RemoteRom, RomEntry, SearchQuery,
 };
 use crate::sources::ranking::{friendly_source_name, SourceSpeedTracker};
 
 /// Calcula la clave canónica de agrupación para un juego a partir de su título limpio.
+/// Unifica artículos iniciales (`The 7th Saga` == `7th Saga`), posesivos (`A Bug s Life` == `A Bug's Life`),
+/// palabras compuestas (`Air Force Delta` == `AirForce Delta`, `Fire Red` == `FireRed`),
+/// sufijos basura (`ISO`, `ROM`, `v1.003`) y ediciones multi-idioma de Pokémon.
 pub fn compute_game_key(clean_title: &str) -> String {
-    let key = normalize_match_key(clean_title);
+    let mut key = normalize_match_key(clean_title);
     if key.is_empty() {
-        clean_title.trim().to_lowercase()
+        return clean_title.trim().to_lowercase();
+    }
+    // Equivalencias exactas conocidas entre catálogos (Vimm / Archive / WowROMs / FC2)
+    key = match key.as_str() {
+        "1080 teneighty snowboarding" => "1080 snowboarding".to_string(),
+        "paper mario 64" => "paper mario".to_string(),
+        "us shenmue" => "shenmue".to_string(),
+        _ => key,
+    };
+    // Eliminar artículo inicial para evitar `the 7th saga` vs `7th saga`
+    let without_art = key
+        .strip_prefix("the ")
+        .or_else(|| key.strip_prefix("a "))
+        .or_else(|| key.strip_prefix("an "))
+        .unwrap_or(&key);
+    // Compactar espacios para fusionar palabras compuestas (`air force delta` == `airforce delta`)
+    let compact: String = without_art
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if compact.len() >= 4 {
+        compact
     } else {
-        key
+        without_art.to_string()
     }
 }
 
@@ -86,9 +111,60 @@ pub fn backfill_game_keys(conn: &mut Connection) -> Result<usize> {
     Ok(count)
 }
 
-/// Limpia títulos truncados heredados (ej. `1080 TenEighty Snowboarding [E`, `AAAHH!!! Real Monsters [Europe`)
-/// y recalcula `game_key` en toda la tabla para fusionar duplicados existentes.
+/// Limpia títulos truncados/sucios heredados (`v1.003`, `ISO`, `[E`, `(Clon`),
+/// purga filas remotas no descargadas ni favoritas de colecciones deprecadas/basura
+/// (`MySnesRoms`, `DreamcastSelfBoot`, `nds_apfix`, `3ds-cia-undatted-encrypted`, `Chd`, `Dc ...`)
+/// y recalcula `game_key` en toda la tabla para fusionar todos los duplicados existentes.
 pub fn recompute_all_game_keys(conn: &mut Connection) -> Result<usize> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static RE_VER: OnceLock<Regex> = OnceLock::new();
+    static RE_TRAIL_FMT: OnceLock<Regex> = OnceLock::new();
+    let re_ver = RE_VER.get_or_init(|| {
+        Regex::new(r"(?i)\s+\b(?:v\d+(?:\.\d+)+\w*|rev\s*[a-z0-9]+)\b").unwrap()
+    });
+    let re_trail_fmt = RE_TRAIL_FMT.get_or_init(|| {
+        Regex::new(r"(?i)\s+\b(?:ISO|ROM)\b$").unwrap()
+    });
+
+    // 1. Purgar filas remotas (NO locales y NO favoritas) de colecciones rotas/deprecadas y romsets basura
+    let purged = conn.execute(
+        "DELETE FROM roms
+         WHERE (local_path IS NULL OR local_path = '')
+           AND is_favorite = 0
+           AND (
+               source_id IN ('DreamcastSelfBoot', 'nds_apfix', '3ds-cia-undatted-encrypted', 'MySnesRoms')
+               OR (source = 'json_feeds' AND (
+                   source_id LIKE 'FC2 JSON%'
+                   OR download_url LIKE '%fightcade.download%'
+                   OR LOWER(clean_title) = 'chd'
+                   OR LOWER(clean_title) LIKE '% chd'
+                   OR LOWER(clean_title) LIKE 'dc %'
+                   OR LOWER(clean_title) = 'gba pal'
+                   OR LOWER(clean_title) LIKE 'unrenamed consoles%'
+               ))
+               OR (source = 'wowroms' AND (
+                   clean_title LIKE '% :'
+                   OR clean_title LIKE '%:'
+                   OR clean_title LIKE '% -'
+                   OR (LENGTH(clean_title) = 30 AND clean_title NOT LIKE '%)' AND clean_title LIKE '% %')
+               ))
+           )",
+        [],
+    )?;
+
+    // Purgar cachés de colecciones deprecadas y feeds FC2 crípticos para que no se re-inyecten
+    let _ = conn.execute(
+        "DELETE FROM collection_cache
+         WHERE cache_key LIKE '%DreamcastSelfBoot%'
+            OR cache_key LIKE '%nds_apfix%'
+            OR cache_key LIKE '%3ds-cia-undatted-encrypted%'
+            OR cache_key LIKE '%MySnesRoms%'
+            OR cache_key LIKE '%fabricioanciaes/fc2json%'",
+        [],
+    );
+
     let rows: Vec<(String, String, String)> = {
         let mut stmt = conn.prepare("SELECT id, clean_title, game_key FROM roms")?;
         let iter = stmt.query_map([], |r| {
@@ -113,6 +189,16 @@ pub fn recompute_all_game_keys(conn: &mut Connection) -> Result<usize> {
                 }
             }
         }
+        let no_ver = re_ver.replace_all(&fixed_title, " ");
+        let collapsed = no_ver.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cleaned = re_trail_fmt
+            .replace(&collapsed, "")
+            .trim_end_matches(|c: char| matches!(c, '-' | ':' | ' '))
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() {
+            fixed_title = cleaned;
+        }
         let new_key = compute_game_key(&fixed_title);
         if new_key != old_key || fixed_title != clean_title {
             updates.push((id, fixed_title, new_key));
@@ -120,11 +206,11 @@ pub fn recompute_all_game_keys(conn: &mut Connection) -> Result<usize> {
     }
 
     if updates.is_empty() {
-        return Ok(0);
+        return Ok(purged);
     }
 
     let tx = conn.transaction()?;
-    let count = updates.len();
+    let count = updates.len() + purged;
     {
         let mut stmt =
             tx.prepare_cached("UPDATE roms SET clean_title = ?2, game_key = ?3 WHERE id = ?1")?;
@@ -307,9 +393,38 @@ pub fn deduplicate_rom_entries(entries: Vec<RomEntry>) -> Vec<RomEntry> {
             continue;
         };
         let sources_count = members.len();
+        let mut playable_disc_nums: Vec<u8> = Vec::new();
+        let mut max_disc_total: usize = 0;
+        for m in &members {
+            let di = parse_disc_info(&format!("{} {}", m.title, m.file_name));
+            if !di.is_non_playable {
+                if let Some(dn) = di.disc_number {
+                    if !playable_disc_nums.contains(&dn) {
+                        playable_disc_nums.push(dn);
+                    }
+                }
+                if let Some(dt) = di.disc_total {
+                    max_disc_total = max_disc_total.max(dt as usize);
+                }
+            }
+        }
+        let disc_count = playable_disc_nums.len().max(if playable_disc_nums.len() > 1 {
+            max_disc_total
+        } else if playable_disc_nums.len() == 1 && max_disc_total > 1 {
+            max_disc_total
+        } else {
+            1
+        });
 
         // Ordenar candidatos para elegir el mejor representante visible
+        // (siempre priorizar Disco 1 jugable y descartar Passport / Bonus Disc como principal)
         members.sort_by(|a, b| {
+            let a_di = parse_disc_info(&format!("{} {}", a.title, a.file_name));
+            let b_di = parse_disc_info(&format!("{} {}", b.title, b.file_name));
+            let a_playable = !a_di.is_non_playable;
+            let b_playable = !b_di.is_non_playable;
+            let a_is_primary_disc = a_di.disc_number.is_none() || a_di.disc_number == Some(1);
+            let b_is_primary_disc = b_di.disc_number.is_none() || b_di.disc_number == Some(1);
             let a_local = a.local_path.as_deref().is_some_and(|s| !s.is_empty());
             let b_local = b.local_path.as_deref().is_some_and(|s| !s.is_empty());
             let a_box_local = a.boxart_local.as_deref().is_some_and(|s| !s.is_empty());
@@ -322,13 +437,20 @@ pub fn deduplicate_rom_entries(entries: Vec<RomEntry>) -> Vec<RomEntry> {
                 .boxart_url
                 .as_deref()
                 .is_some_and(|s| !s.is_empty() && !s.contains("dl.vimm.net"));
-            let a_clean_ok = !a.clean_title.contains('[') && !a.clean_title.contains('(');
-            let b_clean_ok = !b.clean_title.contains('[') && !b.clean_title.contains('(');
+            let is_clean_title_nice = |t: &str| -> bool {
+                let letters: Vec<char> = t.chars().filter(|c| c.is_alphabetic()).collect();
+                let all_upper = letters.len() >= 4 && letters.iter().all(|c| c.is_uppercase());
+                !t.contains('[') && !t.contains('(') && !all_upper && !t.ends_with(':')
+            };
+            let a_clean_ok = is_clean_title_nice(&a.clean_title);
+            let b_clean_ok = is_clean_title_nice(&b.clean_title);
             let a_desc = a.description.as_deref().is_some_and(|s| !s.is_empty());
             let b_desc = b.description.as_deref().is_some_and(|s| !s.is_empty());
 
-            b_local
-                .cmp(&a_local)
+            b_playable
+                .cmp(&a_playable)
+                .then_with(|| b_local.cmp(&a_local))
+                .then_with(|| b_is_primary_disc.cmp(&a_is_primary_disc))
                 .then_with(|| b.is_favorite.cmp(&a.is_favorite))
                 .then_with(|| b_clean_ok.cmp(&a_clean_ok))
                 .then_with(|| b_box_local.cmp(&a_box_local))
@@ -419,6 +541,7 @@ pub fn deduplicate_rom_entries(entries: Vec<RomEntry>) -> Vec<RomEntry> {
         best.game_key = group_id.1;
         best.available_regions = available_regions;
         best.sources_count = sources_count;
+        best.disc_count = disc_count;
         out.push(best);
     }
 
@@ -427,9 +550,12 @@ pub fn deduplicate_rom_entries(entries: Vec<RomEntry>) -> Vec<RomEntry> {
 
 fn map_rom_row(row: &Row<'_>) -> rusqlite::Result<RomEntry> {
     let game_key = row.get::<_, String>("game_key").unwrap_or_default();
+    let title: String = row.get("title")?;
+    let file_name: String = row.get("file_name")?;
+    let di = parse_disc_info(&format!("{title} {file_name}"));
     Ok(RomEntry {
         id: row.get("id")?,
-        title: row.get("title")?,
+        title,
         clean_title: row.get("clean_title")?,
         console: row.get("console")?,
         region: row.get("region")?,
@@ -440,7 +566,7 @@ fn map_rom_row(row: &Row<'_>) -> rusqlite::Result<RomEntry> {
         description: row.get("description")?,
         source: row.get("source")?,
         source_id: row.get("source_id")?,
-        file_name: row.get("file_name")?,
+        file_name,
         file_size: row.get("file_size")?,
         download_url: row.get("download_url")?,
         torrent_path: row.get("torrent_path")?,
@@ -465,6 +591,9 @@ fn map_rom_row(row: &Row<'_>) -> rusqlite::Result<RomEntry> {
         game_key,
         available_regions: Vec::new(),
         sources_count: 1,
+        disc_number: di.disc_number,
+        disc_total: di.disc_total,
+        disc_count: di.disc_total.map(|n| n as usize).unwrap_or(1),
     })
 }
 
@@ -974,12 +1103,14 @@ pub fn get_downloading_roms(conn: &Connection, limit: usize) -> Result<Vec<RomEn
          ORDER BY d.updated_at DESC
          LIMIT ?1",
     )?;
-    let rows = stmt.query_map(params![limit as i64], map_rom_row)?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let rows = stmt.query_map(params![(limit * 4).max(limit) as i64], map_rom_row)?;
+    let mut dedup = deduplicate_rom_entries(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+    dedup.truncate(limit);
+    Ok(dedup)
 }
 
 pub fn get_roms_by_console(conn: &Connection, console: &str, limit: usize) -> Result<Vec<RomEntry>> {
-    let fetch_lim = (limit * 4).max(limit) as i64;
+    let fetch_lim = (limit * 10).max(200) as i64;
     let mut stmt = conn.prepare(
         "SELECT * FROM roms
          WHERE console = ?1
@@ -1083,26 +1214,128 @@ pub fn get_game_variants(
         let any_verified = entries.iter().any(|e| e.dat_verified);
 
         entries.sort_by(|a, b| {
+            let a_di = parse_disc_info(&format!("{} {}", a.title, a.file_name));
+            let b_di = parse_disc_info(&format!("{} {}", b.title, b.file_name));
+            let a_playable = !a_di.is_non_playable;
+            let b_playable = !b_di.is_non_playable;
+            let a_disc1 = a_di.disc_number.is_none() || a_di.disc_number == Some(1);
+            let b_disc1 = b_di.disc_number.is_none() || b_di.disc_number == Some(1);
             let a_local = a.local_path.as_deref().is_some_and(|p| !p.is_empty());
             let b_local = b.local_path.as_deref().is_some_and(|p| !p.is_empty());
-            b_local.cmp(&a_local).then_with(|| {
-                let sa = SourceSpeedTracker::score_candidate(
-                    &a.source,
-                    a.download_url.as_deref(),
-                    &a.console,
-                    &a.file_name,
-                    has_ps1_bios,
-                );
-                let sb = SourceSpeedTracker::score_candidate(
-                    &b.source,
-                    b.download_url.as_deref(),
-                    &b.console,
-                    &b.file_name,
-                    has_ps1_bios,
-                );
-                sb.cmp(&sa)
-            })
+            b_playable
+                .cmp(&a_playable)
+                .then_with(|| b_disc1.cmp(&a_disc1))
+                .then_with(|| b_local.cmp(&a_local))
+                .then_with(|| {
+                    let sa = SourceSpeedTracker::score_candidate(
+                        &a.source,
+                        a.download_url.as_deref(),
+                        &a.console,
+                        &a.file_name,
+                        has_ps1_bios,
+                    );
+                    let sb = SourceSpeedTracker::score_candidate(
+                        &b.source,
+                        b.download_url.as_deref(),
+                        &b.console,
+                        &b.file_name,
+                        has_ps1_bios,
+                    );
+                    sb.cmp(&sa)
+                })
         });
+
+        // Agrupar discos reales (Disc 1..N) dentro de la región (PS1, Dreamcast, PS2)
+        let mut discs_map: BTreeMap<(bool, u8), &RomEntry> = BTreeMap::new();
+        let mut max_total_hint: Option<u8> = None;
+        for e in &entries {
+            let di = parse_disc_info(&format!("{} {}", e.title, e.file_name));
+            if let Some(dnum) = di.disc_number {
+                if !di.is_non_playable {
+                    if let Some(dt) = di.disc_total {
+                        max_total_hint = Some(max_total_hint.map(|m| m.max(dt)).unwrap_or(dt));
+                    }
+                }
+                let key = (di.is_non_playable, dnum);
+                discs_map
+                    .entry(key)
+                    .and_modify(|cur| {
+                        let cur_local = cur.local_path.as_deref().is_some_and(|p| !p.is_empty());
+                        let new_local = e.local_path.as_deref().is_some_and(|p| !p.is_empty());
+                        let cur_score = SourceSpeedTracker::score_candidate(
+                            &cur.source,
+                            cur.download_url.as_deref(),
+                            &cur.console,
+                            &cur.file_name,
+                            has_ps1_bios,
+                        );
+                        let new_score = SourceSpeedTracker::score_candidate(
+                            &e.source,
+                            e.download_url.as_deref(),
+                            &e.console,
+                            &e.file_name,
+                            has_ps1_bios,
+                        );
+                        if (new_local && !cur_local) || (new_local == cur_local && new_score > cur_score) {
+                            *cur = e;
+                        }
+                    })
+                    .or_insert(e);
+            }
+        }
+
+        let playable_disc_count = discs_map.keys().filter(|(bonus, _)| !*bonus).count();
+        let discs: Vec<DiscOption> = if playable_disc_count >= 2
+            || max_total_hint.is_some_and(|t| t >= 2)
+        {
+            discs_map
+                .into_iter()
+                .map(|((is_bonus, disc_number), entry)| DiscOption {
+                    disc_number,
+                    disc_total: max_total_hint.or(entry.disc_total),
+                    rom_id: entry.id.clone(),
+                    file_name: entry.file_name.clone(),
+                    file_size: entry.file_size,
+                    is_downloaded: entry
+                        .local_path
+                        .as_deref()
+                        .is_some_and(|p| !p.is_empty() && std::path::Path::new(p).exists()),
+                    local_path: entry.local_path.clone(),
+                    is_bonus,
+                    fastest_source: friendly_source_name(&entry.source).to_string(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let disc_count = discs
+            .iter()
+            .filter(|d| !d.is_bonus)
+            .count()
+            .max(max_total_hint.unwrap_or(1) as usize);
+
+        // Detectar playlist .m3u existente junto a los discos descargados
+        let m3u_path = discs
+            .iter()
+            .filter(|d| !d.is_bonus)
+            .find_map(|d| d.local_path.as_deref())
+            .and_then(|lp| {
+                let parent = std::path::Path::new(lp).parent()?;
+                std::fs::read_dir(parent)
+                    .ok()?
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("m3u"))
+                            && p.file_stem()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|s| compute_game_key(s) == target.game_key)
+                    })
+                    .map(|p| p.to_string_lossy().to_string())
+            });
 
         let best = &entries[0];
         let best_size = if best.file_size > 0 {
@@ -1158,6 +1391,9 @@ pub fn get_game_variants(
             language: best_lang,
             languages,
             language_options,
+            discs,
+            disc_count,
+            m3u_path,
             is_downloaded: any_downloaded,
             dat_verified: any_verified,
             sources_count,
@@ -1174,8 +1410,30 @@ pub fn get_game_variants(
     Ok(variants)
 }
 
+/// Devuelve los discos de un juego para la región de `rom_id` (ordenados de Disco 1 a Disco N).
+pub fn get_discs_for_rom(
+    conn: &Connection,
+    rom_id: &str,
+    has_ps1_bios: bool,
+) -> Result<Vec<DiscOption>> {
+    let Some(target) = get_rom_by_id(conn, rom_id)? else {
+        return Ok(Vec::new());
+    };
+    let target_region = canonical_region(target.region.as_deref());
+    let variants = get_game_variants(conn, rom_id, has_ps1_bios)?;
+    if let Some(v) = variants
+        .iter()
+        .find(|v| v.region.eq_ignore_ascii_case(&target_region))
+        .or_else(|| variants.first())
+    {
+        return Ok(v.discs.clone());
+    }
+    Ok(Vec::new())
+}
+
 /// Devuelve todos los espejos descargables de un juego ordenados del más rápido al más lento:
 /// primero los de la misma región que `rom_id`, luego los de otras regiones como fallback.
+/// Respeta el `disc_number` exacto (nunca mezcla Disco 2 con Disco 1 ni sustituye por Passport/Bonus Disc).
 pub fn get_ranked_mirrors_for_rom(
     conn: &Connection,
     rom_id: &str,
@@ -1185,6 +1443,7 @@ pub fn get_ranked_mirrors_for_rom(
         return Ok(Vec::new());
     };
     let target_region = canonical_region(target.region.as_deref());
+    let target_disc = parse_disc_info(&format!("{} {}", target.title, target.file_name));
     let siblings = get_group_siblings(conn, &target)?;
 
     let mut same_region = Vec::new();
@@ -1195,6 +1454,22 @@ pub fn get_ranked_mirrors_for_rom(
             || entry.torrent_path.as_deref().is_some_and(|p| !p.is_empty());
         if !has_target {
             continue;
+        }
+        let ed = parse_disc_info(&format!("{} {}", entry.title, entry.file_name));
+        // Nunca sustituir un disco jugable por un Passport/Bonus Disc
+        if !target_disc.is_non_playable && ed.is_non_playable {
+            continue;
+        }
+        // Si pedimos un disco concreto (ej. Disc 2), aceptar solo espejos del mismo disco
+        if let Some(tnum) = target_disc.disc_number {
+            if let Some(enum_d) = ed.disc_number {
+                if enum_d != tnum {
+                    continue;
+                }
+            } else if tnum > 1 {
+                // Para Disc 2+, no caer a un archivo sin número de disco
+                continue;
+            }
         }
         let reg = canonical_region(entry.region.as_deref());
         if reg.eq_ignore_ascii_case(&target_region) {

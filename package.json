@@ -1,6 +1,6 @@
 {
   "name": "romvault",
-  "version": "0.4.5",
+  "version": "0.5.0",
   "private": true,
   "description": "ROMVault — Gestor, descargador y reproductor integrado de 10 consolas para Linux estilo Big Picture",
   "type": "module",
@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-opener": "^2.2.0"
   },
   "devDependencies": {

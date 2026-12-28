@@ -57,6 +57,21 @@ export interface RomEntry {
 	game_key?: string;
 	available_regions?: string[];
 	sources_count?: number;
+	disc_number?: number | null;
+	disc_total?: number | null;
+	disc_count?: number;
+}
+
+export interface DiscOption {
+	disc_number: number;
+	disc_total: number | null;
+	rom_id: string;
+	file_name: string;
+	file_size: number;
+	is_downloaded: boolean;
+	local_path: string | null;
+	is_bonus: boolean;
+	fastest_source: string;
 }
 
 export interface LanguageOption {
@@ -77,6 +92,9 @@ export interface RegionVariant {
 	language: string | null;
 	languages: string[];
 	language_options: LanguageOption[];
+	discs?: DiscOption[];
+	disc_count?: number;
+	m3u_path?: string | null;
 	is_downloaded: boolean;
 	dat_verified: boolean;
 	sources_count: number;
@@ -179,12 +197,27 @@ export interface ScanResult {
 	errors: string[];
 }
 
+export interface ImportLocalResult {
+	total_candidates: number;
+	imported: number;
+	skipped_existing: number;
+	verified: number;
+	duplicates: number;
+	failed: number;
+	imported_rom_ids: string[];
+	errors: string[];
+	message: string;
+}
+
 export interface SaveStateInfo {
 	path: string;
 	name: string;
 	modified_at: string;
 	size_bytes: number;
 }
+
+export type DisplayMode = 'fit' | 'fill' | 'integer';
+export type VideoFilter = 'smooth' | 'sharp' | 'crt';
 
 export interface PlayerInfo {
 	rom_id: string;
@@ -197,6 +230,9 @@ export interface PlayerInfo {
 	core_installed: boolean;
 	is_downloaded: boolean;
 	needs_bios_warning?: string | null;
+	display_mode?: DisplayMode;
+	video_filter?: VideoFilter;
+	volume?: number;
 }
 
 export interface NativeSessionStatus {
@@ -211,6 +247,8 @@ export interface NativePlayerEvent {
 	rom_id?: string;
 	event: string;
 	message: string;
+	index?: number;
+	total?: number;
 }
 
 export interface MyListData {
@@ -285,6 +323,8 @@ export interface EmulationPresetMeta {
 export interface ConsoleEmulationOverride {
 	resolution_scale?: number | null;
 	aspect_ratio?: string | null;
+	display_mode?: DisplayMode | null;
+	video_filter?: VideoFilter | null;
 	screen_layout?: string | null;
 	color_correction?: boolean | null;
 	audio_quality?: string | null;
@@ -294,6 +334,9 @@ export interface ConsoleEmulationOverride {
 
 export interface EmulationConfig {
 	preset: string;
+	display_mode: DisplayMode;
+	video_filter: VideoFilter;
+	volume: number;
 	per_console: Record<string, ConsoleEmulationOverride>;
 }
 
@@ -500,6 +543,8 @@ export const api = {
 	getPreloadStatus: () => invoke<PreloadStatus>('get_preload_status'),
 	getRomDetail: (romId: string) => invoke<RomEntry>('get_rom_detail', { romId }),
 	getGameVariants: (romId: string) => invoke<RegionVariant[]>('get_game_variants', { romId }),
+	getRomDiscs: (romId: string) => invoke<DiscOption[]>('get_rom_discs', { romId }),
+	enqueueAllDiscs: (romId: string) => invoke<DownloadTask[]>('enqueue_all_discs', { romId }),
 	toggleFavorite: (romId: string) => invoke<boolean>('toggle_favorite', { romId }),
 	deleteLocalRom: (romId: string) => invoke<string>('delete_local_rom', { romId }),
 	enqueueDownload: (romId: string) => invoke<DownloadTask>('enqueue_download', { romId }),
@@ -514,6 +559,12 @@ export const api = {
 	importDatFile: (consoleId: string, filePath: string) =>
 		invoke<number>('import_dat_file', { console: consoleId, filePath }),
 	scanLibrary: () => invoke<ScanResult>('scan_library'),
+	importLocalRoms: (paths: string[], consoleOverride?: string | null, copyToLibrary = true) =>
+		invoke<ImportLocalResult>('import_local_roms', {
+			paths,
+			consoleOverride: consoleOverride ?? null,
+			copyToLibrary
+		}),
 	fetchRomMetadata: (romId: string) => invoke<RomEntry>('fetch_rom_metadata', { romId }),
 	resolveRomCover: (romId: string) => invoke<RomEntry>('resolve_rom_cover', { romId }),
 	repairBoxarts: () => invoke<BoxartRepairResult>('repair_boxarts'),
@@ -537,7 +588,7 @@ export const api = {
 			fullscreen: fullscreen ?? null
 		}),
 	stopNativePlayer: () => invoke<string>('stop_native_player'),
-	nativePlayerCommand: (command: 'SAVE_STATE' | 'LOAD_STATE' | 'TOGGLE_FULLSCREEN' | 'QUIT') =>
+	nativePlayerCommand: (command: string) =>
 		invoke<string>('native_player_command', { command }),
 	getNativePlayerStatus: () => invoke<NativeSessionStatus>('get_native_player_status'),
 	onNativePlayerEvent: (cb: (ev: NativePlayerEvent) => void): Promise<UnlistenFn> =>

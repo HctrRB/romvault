@@ -126,6 +126,7 @@ impl WowRomsSource {
 
         for card in doc.select(card_sel) {
             let mut matched_href = None;
+            let mut rom_slug = None;
             let mut rom_id = None;
             let mut title_text = String::new();
 
@@ -141,6 +142,7 @@ impl WowRomsSource {
                         continue;
                     }
                     matched_href = Some(href.to_string());
+                    rom_slug = Some(cap[2].to_string());
                     rom_id = Some(cap[3].to_string());
                     let txt = a.text().collect::<String>().trim().to_string();
                     if txt.len() > title_text.len() {
@@ -157,19 +159,52 @@ impl WowRomsSource {
             }
 
             let mut boxart_url = None;
+            let mut alt_title = String::new();
             if let Some(img) = card.select(img_sel).next() {
                 if let Some(src) = img.value().attr("src").or_else(|| img.value().attr("data-src")) {
                     if src.starts_with("http") {
                         boxart_url = Some(src.replace("/152-152/", "/300-300/"));
                     }
                 }
-                if title_text.is_empty() {
-                    if let Some(alt) = img.value().attr("alt") {
-                        title_text = alt
-                            .replace("roms game emulator download", "")
-                            .replace("rom download", "")
-                            .trim()
-                            .to_string();
+                if let Some(alt) = img.value().attr("alt") {
+                    alt_title = alt
+                        .replace("roms game emulator download", "")
+                        .replace("rom download", "")
+                        .trim()
+                        .to_string();
+                }
+            }
+
+            // WowROMs trunca el texto visible del enlace a ~30 caracteres (`Aidyn Chronicles - The First M`, `90 Minutes : European Prime Go`).
+            // Si está cortado, reconstruir desde `img[alt]` o desde el slug completo del href.
+            let looks_truncated = title_text.is_empty()
+                || title_text.ends_with(':')
+                || title_text.ends_with('-')
+                || title_text.ends_with("...")
+                || (title_text.chars().count() >= 27
+                    && title_text.chars().count() <= 33
+                    && rom_slug
+                        .as_deref()
+                        .is_some_and(|s| s.len() > title_text.len() + 2));
+
+            if looks_truncated {
+                if alt_title.len() > title_text.len() + 1 && !Self::is_junk_title(&alt_title) {
+                    title_text = alt_title;
+                } else if let Some(ref slug) = rom_slug {
+                    let from_slug = slug
+                        .split('-')
+                        .filter(|w| !w.is_empty())
+                        .map(|w| {
+                            let mut chs = w.chars();
+                            match chs.next() {
+                                Some(first) => first.to_uppercase().collect::<String>() + chs.as_str(),
+                                None => String::new(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if from_slug.len() > title_text.len() {
+                        title_text = from_slug;
                     }
                 }
             }
@@ -302,12 +337,14 @@ impl WowRomsSource {
             }
         }
 
-        let url = if text.trim().is_empty() {
+        let q_trim = text.trim();
+        let url = if q_trim.is_empty() {
             format!("https://wowroms.com/en/roms/list/{slug}")
         } else {
+            // Endpoint real del formulario de búsqueda de WowROMs
             format!(
-                "https://wowroms.com/en/roms/list/{slug}?search={}",
-                urlencoding::encode(text.trim())
+                "https://wowroms.com/en/roms/list?search={}",
+                urlencoding::encode(q_trim)
             )
         };
 
@@ -325,7 +362,19 @@ impl WowRomsSource {
             return Err(anyhow!("WowROMs devolvió HTTP {}", resp.status()));
         }
         let html = resp.text().await?;
-        let parsed = Self::parse_listing_html(console, &html, limit);
+        let mut parsed = Self::parse_listing_html(console, &html, limit * 2);
+        let q_tokens: Vec<String> = q_trim
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|s| s.to_lowercase())
+            .filter(|s| s.len() >= 2)
+            .collect();
+        if !q_tokens.is_empty() {
+            parsed.retain(|r| {
+                let hay = format!("{} {}", r.clean_title, r.title).to_lowercase();
+                q_tokens.iter().all(|tok| hay.contains(tok))
+            });
+        }
+        parsed.truncate(limit);
         if let Ok(mut guard) = wowroms_cache().write() {
             if guard.len() > 96 {
                 guard.retain(|_, (ts, _)| ts.elapsed() < WOWROMS_CACHE_TTL);

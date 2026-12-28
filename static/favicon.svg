@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#19191E"/>
+      <stop offset="55%" stop-color="#0C0C0F"/>
+      <stop offset="100%" stop-color="#050507"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="112" y1="104" x2="404" y2="408" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="60%" stop-color="#D4D4D8"/>
+      <stop offset="100%" stop-color="#71717A"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="488" height="488" rx="112" fill="url(#bg)"/>
+  <rect x="15" y="15" width="482" height="482" rx="109" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="6"/>
+  <path d="M 358.8 153.2 A 145.4 145.4 0 1 0 358.8 358.8" stroke="url(#ring)" stroke-width="34" stroke-linecap="round"/>
+  <rect x="160" y="214" width="16" height="84" rx="8" fill="#00D4FF"/>
+  <path d="M 218 184 C 218 175.5 227.3 170.3 234.6 174.7 L 352.4 246.7 C 359.3 250.9 359.3 261.1 352.4 265.3 L 234.6 337.3 C 227.3 341.7 218 336.5 218 328 Z" fill="#FFFFFF"/>
+</svg>

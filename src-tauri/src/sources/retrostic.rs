@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use futures_util::future::join_all;
 use regex::Regex;
 use reqwest::Client;
 use scraper::{Html, Selector};
@@ -48,13 +47,56 @@ impl RetrosticSource {
         }
     }
 
+    pub fn console_from_slug(slug: &str) -> Option<&'static str> {
+        match slug {
+            "snes" => Some("snes"),
+            "n64" => Some("n64"),
+            "gba" => Some("gba"),
+            "gb" => Some("gb"),
+            "gbc" => Some("gbc"),
+            "nds" => Some("ds"),
+            "ps-1" => Some("ps1"),
+            "ps-2" => Some("ps2"),
+            "dreamcast" => Some("dreamcast"),
+            _ => None,
+        }
+    }
+
+    fn clean_retrostic_title(raw: &str) -> String {
+        static RE_NOISE: OnceLock<Regex> = OnceLock::new();
+        let re_noise = RE_NOISE.get_or_init(|| {
+            Regex::new(r"(?i)\b(?:SCUS|SCES|SLUS|SLES|SLPS|SLPM|SCPS|PBPX|NTSC-U|NTSC-J|NTSC|PAL)[-\s]?\d*\b|\b(?:ISO|ROM)\b")
+                .expect("regex retrostic noise válida")
+        });
+        let cleaned = re_noise.replace_all(raw, " ");
+        cleaned
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim_matches(|c: char| matches!(c, '-' | '_' | ' ' | '|'))
+            .to_string()
+    }
+
     pub fn parse_listing_html(console: &str, html: &str, limit: usize) -> Vec<RemoteRom> {
+        Self::parse_listing_html_filtered(Some(console), html, "", limit)
+    }
+
+    pub fn parse_listing_html_filtered(
+        console_filter: Option<&str>,
+        html: &str,
+        filter_text: &str,
+        limit: usize,
+    ) -> Vec<RemoteRom> {
         static SEL_LINK: OnceLock<Option<Selector>> = OnceLock::new();
         static SEL_IMG: OnceLock<Option<Selector>> = OnceLock::new();
         static RE_HREF: OnceLock<Regex> = OnceLock::new();
 
-        let Some(expected_slug) = Self::console_slug(console) else {
-            return Vec::new();
+        let expected_slug = match console_filter {
+            Some(c) if !c.is_empty() && c != "all" => match Self::console_slug(c) {
+                Some(s) => Some(s),
+                None => return Vec::new(),
+            },
+            _ => None,
         };
 
         let doc = Html::parse_document(html);
@@ -67,6 +109,12 @@ impl RetrosticSource {
         let re_href = RE_HREF.get_or_init(|| {
             Regex::new(r"^/roms/([^/]+)/([^/?#]+)$").expect("regex retrostic válida")
         });
+
+        let q_tokens: Vec<String> = filter_text
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|s| s.to_lowercase())
+            .filter(|s| s.len() >= 2)
+            .collect();
 
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -81,14 +129,22 @@ impl RetrosticSource {
             };
             let slug = &cap[1];
             let rom_slug = &cap[2];
-            if slug != expected_slug
-                || rom_slug == "download"
+            if let Some(exp) = expected_slug {
+                if slug != exp {
+                    continue;
+                }
+            }
+            let Some(console) = Self::console_from_slug(slug) else {
+                continue;
+            };
+            if rom_slug == "download"
                 || rom_slug == "page"
                 || rom_slug.starts_with("page-")
             {
                 continue;
             }
-            if !seen.insert(rom_slug.to_string()) {
+            let dedup_key = format!("{slug}/{rom_slug}");
+            if !seen.insert(dedup_key) {
                 continue;
             }
 
@@ -121,16 +177,32 @@ impl RetrosticSource {
                 title_text = rom_slug.replace('-', " ");
             }
             let low_t = title_text.to_lowercase();
-            if low_t.starts_with("download") || low_t == expected_slug || low_t == "roms" {
+            if low_t.starts_with("download") || low_t == slug || low_t == "roms" {
                 continue;
             }
 
             let parsed = parse_rom_filename(&title_text);
+            let clean_title = Self::clean_retrostic_title(&parsed.clean_title);
+            let clean_title = if clean_title.len() >= 2 {
+                clean_title
+            } else {
+                parsed.clean_title
+            };
+
+            // Exigir coincidencia real con la consulta para que nunca se cuelen juegos populares laterales
+            if !q_tokens.is_empty() {
+                let hay = format!("{clean_title} {title_text} {}", rom_slug.replace('-', " "))
+                    .to_lowercase();
+                if !q_tokens.iter().all(|tok| hay.contains(tok)) {
+                    continue;
+                }
+            }
+
             let region = parsed.region.or_else(|| {
                 let rs = rom_slug.to_lowercase();
-                if rs.contains("-europe") || rs.ends_with("-e") {
+                if rs.contains("-europe") || rs.ends_with("-e") || rs.contains("-sces-") || rs.contains("-sles-") {
                     Some("Europe".into())
-                } else if rs.contains("-japan") || rs.ends_with("-j") {
+                } else if rs.contains("-japan") || rs.ends_with("-j") || rs.contains("-slpm-") || rs.contains("-slps-") {
                     Some("Japan".into())
                 } else if rs.contains("-spain") {
                     Some("Spain".into())
@@ -140,11 +212,11 @@ impl RetrosticSource {
             });
             let file_name = format!(
                 "{} ({}).zip",
-                parsed.clean_title,
+                clean_title,
                 region.as_deref().unwrap_or("USA")
             );
             let (fb_box, screenshot_url) =
-                best_cached_thumbnail_urls(console, &file_name, &parsed.clean_title)
+                best_cached_thumbnail_urls(console, &file_name, &clean_title)
                     .map(|(b, s)| (Some(b), Some(s)))
                     .unwrap_or((None, None));
 
@@ -153,7 +225,7 @@ impl RetrosticSource {
                 source_id: rom_slug.to_string(),
                 console: console.to_string(),
                 title: title_text,
-                clean_title: parsed.clean_title,
+                clean_title,
                 file_name,
                 file_size: 0,
                 region,
@@ -251,7 +323,8 @@ impl RetrosticSource {
         let Some(slug) = Self::console_slug(console) else {
             return Ok(Vec::new());
         };
-        let key = format!("{console}|{}|{limit}", text.trim().to_lowercase());
+        let q_trim = text.trim();
+        let key = format!("{console}|{}|{limit}", q_trim.to_lowercase());
         if let Ok(guard) = retrostic_cache().read() {
             if let Some((ts, cached)) = guard.get(&key) {
                 if ts.elapsed() < RETROSTIC_CACHE_TTL {
@@ -260,12 +333,13 @@ impl RetrosticSource {
             }
         }
 
-        let url = if text.trim().is_empty() {
+        let url = if q_trim.is_empty() {
             format!("https://www.retrostic.com/roms/{slug}")
         } else {
+            // Endpoint real de búsqueda de Retrostic (/roms/{slug}?search= ignora la consulta)
             format!(
-                "https://www.retrostic.com/roms/{slug}?search={}",
-                urlencoding::encode(text.trim())
+                "https://www.retrostic.com/search?search_term_string={}",
+                urlencoding::encode(q_trim)
             )
         };
 
@@ -280,7 +354,42 @@ impl RetrosticSource {
             return Err(anyhow!("Retrostic devolvió HTTP {}", resp.status()));
         }
         let html = resp.text().await?;
-        let parsed = Self::parse_listing_html(console, &html, limit);
+        let parsed = Self::parse_listing_html_filtered(Some(console), &html, q_trim, limit);
+        if let Ok(mut guard) = retrostic_cache().write() {
+            if guard.len() > 96 {
+                guard.retain(|_, (ts, _)| ts.elapsed() < RETROSTIC_CACHE_TTL);
+            }
+            guard.insert(key, (Instant::now(), parsed.clone()));
+        }
+        Ok(parsed)
+    }
+
+    async fn search_all_consoles(&self, text: &str, limit: usize) -> Result<Vec<RemoteRom>> {
+        let q_trim = text.trim();
+        let key = format!("all|{}|{limit}", q_trim.to_lowercase());
+        if let Ok(guard) = retrostic_cache().read() {
+            if let Some((ts, cached)) = guard.get(&key) {
+                if ts.elapsed() < RETROSTIC_CACHE_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        let url = format!(
+            "https://www.retrostic.com/search?search_term_string={}",
+            urlencoding::encode(q_trim)
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, UA)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("Retrostic devolvió HTTP {}", resp.status()));
+        }
+        let html = resp.text().await?;
+        let parsed = Self::parse_listing_html_filtered(None, &html, q_trim, limit);
         if let Ok(mut guard) = retrostic_cache().write() {
             if guard.len() > 96 {
                 guard.retain(|_, (ts, _)| ts.elapsed() < RETROSTIC_CACHE_TTL);
@@ -308,21 +417,7 @@ impl RomSource for RetrosticSource {
             Some(c) if c != "all" && !c.is_empty() => {
                 self.search_single_console(c, q_text, limit).await
             }
-            _ if !q_text.is_empty() => {
-                let consoles = ["snes", "n64", "gba", "gb", "gbc", "ds", "ps1", "ps2", "dreamcast"];
-                let per_c = (limit / consoles.len()).max(4);
-                let futs = consoles
-                    .iter()
-                    .map(|c| self.search_single_console(c, q_text, per_c));
-                let mut combined = Vec::new();
-                for res in join_all(futs).await {
-                    if let Ok(items) = res {
-                        combined.extend(items);
-                    }
-                }
-                combined.truncate(limit);
-                Ok(combined)
-            }
+            _ if !q_text.is_empty() => self.search_all_consoles(q_text, limit).await,
             _ => self.search_single_console("snes", q_text, limit).await,
         }
     }
@@ -385,6 +480,24 @@ mod tests {
             out[0].download_url.as_deref(),
             Some("retrostic://snes/super-mario-kart-full-g-81982")
         );
+    }
+
+    #[test]
+    fn filtra_resultados_retrostic_por_consulta_y_descarta_populares_cruzados() {
+        let html = r#"
+          <a href="/roms/ps-1/crash-bandicoot-u-iso-scus-94900-81197">Crash Bandicoot (U) ISO SCUS-94900</a>
+          <a href="/roms/ps-1/spyro-year-of-the-dragon-iso-sces-02835-81645">Spyro - Year of the Dragon ISO SCES-02835</a>
+          <a href="/roms/gba/spyro-season-of-ice-12989">Spyro Season of Ice</a>
+        "#;
+        let out = RetrosticSource::parse_listing_html_filtered(
+            Some("ps1"),
+            html,
+            "Spyro - Year of the Dragon",
+            10,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].source_id, "spyro-year-of-the-dragon-iso-sces-02835-81645");
+        assert_eq!(out[0].clean_title, "Spyro - Year of the Dragon");
     }
 
     #[test]

@@ -18,7 +18,6 @@
 	let {
 		title,
 		subtitle = null,
-		accentColor = '#00d4ff',
 		items = [],
 		loading = false,
 		onSelectRom,
@@ -40,27 +39,26 @@
 </script>
 
 <section
-	class="relative flex flex-col gap-3"
-	style="content-visibility: auto; contain-intrinsic-size: auto 430px;"
+	class="relative mx-auto flex w-full max-w-[1800px] flex-col gap-1"
+	style="content-visibility: auto; contain-intrinsic-size: auto 400px;"
 >
 	<div class="flex items-end justify-between px-6 lg:px-10">
-		<div class="flex items-center gap-3">
-			<span class="h-7 w-1.5 rounded-full" style="background: {accentColor}; box-shadow: 0 0 12px {accentColor}99;"></span>
-			<div>
-				<h2 class="text-2xl font-extrabold tracking-tight text-white lg:text-[26px]">{title}</h2>
-				{#if subtitle}
-					<p class="text-xs font-medium text-slate-400">{subtitle} · {t('shelf.titles', { count: items.length })}</p>
-				{/if}
-			</div>
+		<div class="flex items-baseline gap-3">
+			<h2 class="text-xl font-semibold tracking-tight text-white lg:text-2xl">{title}</h2>
+			{#if subtitle}
+				<p class="hidden text-xs font-medium text-zinc-500 sm:block">
+					{subtitle} · {t('shelf.titles', { count: items.length })}
+				</p>
+			{/if}
 		</div>
 
-		<div class="flex items-center gap-2">
+		<div class="flex items-center gap-1.5 py-1">
 			{#if onViewAll}
 				<button
 					type="button"
 					data-bp-focus="true"
 					onclick={onViewAll}
-					class="bp-focusable rounded-xl border border-white/10 bg-white/[0.05] px-3.5 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-white/10 hover:text-white"
+					class="bp-focusable rounded-md px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition hover:bg-white/[0.06] hover:text-white"
 				>
 					{t('shelf.viewAll')}
 				</button>
@@ -68,32 +66,32 @@
 			<button
 				type="button"
 				onclick={() => scrollBy(-680)}
-				class="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/[0.05] text-slate-300 transition hover:bg-white/15 hover:text-white"
+				class="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.08] bg-[#111114] text-zinc-400 transition hover:border-white/20 hover:text-white"
 				aria-label={t('shelf.scrollLeft')}
 			>
-				<Icon name="chevron-left" size={18} />
+				<Icon name="chevron-left" size={16} />
 			</button>
 			<button
 				type="button"
 				onclick={() => scrollBy(680)}
-				class="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/[0.05] text-slate-300 transition hover:bg-white/15 hover:text-white"
+				class="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.08] bg-[#111114] text-zinc-400 transition hover:border-white/20 hover:text-white"
 				aria-label={t('shelf.scrollRight')}
 			>
-				<Icon name="chevron-right" size={18} />
+				<Icon name="chevron-right" size={16} />
 			</button>
 		</div>
 	</div>
 
 	<div
 		bind:this={scroller}
-		class="shelf-scroll flex gap-5 overflow-x-auto px-6 pb-5 pt-2 lg:px-10"
+		class="shelf-scroll -my-3 flex gap-4 overflow-x-auto px-6 py-6 lg:px-10"
 	>
 		{#if loading}
 			{#each Array(6) as _}
 				<SkeletonCard />
 			{/each}
 		{:else if items.length === 0}
-			<div class="flex h-44 w-full items-center justify-center rounded-2xl border border-dashed border-white/10 bg-white/[0.02] px-6 text-center text-sm text-slate-400">
+			<div class="flex h-40 w-full items-center justify-center rounded-lg border border-dashed border-white/[0.1] bg-[#0b0b0e] px-6 text-center text-sm text-zinc-500">
 				{t('shelf.empty')}
 			</div>
 		{:else}
@@ -104,10 +102,10 @@
 				<button
 					type="button"
 					onclick={() => (visibleCount = items.length)}
-					class="bp-card flex shrink-0 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-white/15 bg-[#121424] text-sm font-bold text-slate-200 hover:border-[#00d4ff]/60 hover:text-[#00d4ff]"
+					class="bp-card flex shrink-0 flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-white/[0.12] bg-[#111114] text-sm font-semibold text-zinc-300 transition hover:border-white/30 hover:text-white"
 				>
 					<span>{t('shelf.showMore')}</span>
-					<span class="text-xs font-semibold text-slate-400">{t('shelf.moreTitles', { count: remaining })}</span>
+					<span class="text-xs font-normal text-zinc-500">{t('shelf.moreTitles', { count: remaining })}</span>
 				</button>
 			{/if}
 		{/if}

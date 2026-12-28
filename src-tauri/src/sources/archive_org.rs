@@ -105,13 +105,19 @@ impl ArchiveOrgSource {
         meta.extensions.iter().any(|ext| low.ends_with(ext))
     }
 
-    fn build_download_url(identifier: &str, file_path: &str) -> String {
-        let encoded_path = file_path
+    pub(crate) fn build_download_url(identifier: &str, file_path: &str) -> String {
+        let normalized = file_path.replace('\\', "/");
+        let encoded_path = normalized
+            .trim_start_matches('/')
             .split('/')
+            .filter(|seg| !seg.is_empty())
             .map(|seg| urlencoding::encode(seg).into_owned())
             .collect::<Vec<_>>()
             .join("/");
-        format!("https://archive.org/download/{}/{encoded_path}", urlencoding::encode(identifier))
+        format!(
+            "https://archive.org/download/{}/{encoded_path}",
+            urlencoding::encode(identifier.trim())
+        )
     }
 
     fn file_to_remote(console: &str, f: CachedArchiveFile) -> RemoteRom {
@@ -294,7 +300,10 @@ impl ArchiveOrgSource {
                 if !Self::matches_filters(&remote, query) {
                     continue;
                 }
-                let dedup = format!("{}|{}", console, remote.clean_title.to_lowercase());
+                let disc_tag = crate::consoles::parse_disc_info(&remote.file_name)
+                    .disc_number
+                    .unwrap_or(0);
+                let dedup = format!("{}|{}|d{disc_tag}", console, remote.clean_title.to_lowercase());
                 if seen.insert(dedup) {
                     out.push(remote);
                     if out.len() >= limit {
@@ -345,7 +354,11 @@ impl ArchiveOrgSource {
                     break;
                 }
                 let remote = Self::file_to_remote(&console, f.clone());
-                if seen.insert(remote.clean_title.to_lowercase()) {
+                let disc_tag = crate::consoles::parse_disc_info(&remote.file_name)
+                    .disc_number
+                    .unwrap_or(0);
+                let key = format!("{}|d{disc_tag}", remote.clean_title.to_lowercase());
+                if seen.insert(key) {
                     bucket.push(remote);
                 }
             }
@@ -467,6 +480,14 @@ impl ArchiveOrgSource {
             if low.contains("beta") || low.contains("proto") || low.contains("demo") || low.contains("sample") {
                 s -= 80;
             }
+            let disc = crate::consoles::parse_disc_info(name);
+            if disc.is_non_playable {
+                s -= 140;
+            } else if disc.disc_number == Some(1) {
+                s += 15;
+            } else if let Some(n) = disc.disc_number {
+                s -= (n as i32).min(6);
+            }
             if low.contains("aftermarket") || low.contains("(unl)") || low.contains("bios") {
                 s -= 60;
             }
@@ -531,7 +552,10 @@ impl RomSource for ArchiveOrgSource {
                 };
                 for f in files.iter() {
                     let remote = Self::file_to_remote(&console, f.clone());
-                    let dedup_key = format!("{}|{}", console, remote.clean_title.to_lowercase());
+                    let disc_tag = crate::consoles::parse_disc_info(&remote.file_name)
+                        .disc_number
+                        .unwrap_or(0);
+                    let dedup_key = format!("{}|{}|d{disc_tag}", console, remote.clean_title.to_lowercase());
                     if !Self::matches_filters(&remote, query) || !local_seen.insert(dedup_key) {
                         continue;
                     }
@@ -557,7 +581,10 @@ impl RomSource for ArchiveOrgSource {
                     };
                     for f in files.iter() {
                         let remote = Self::file_to_remote(&console, f.clone());
-                        let dedup_key = format!("{}|{}", console, remote.clean_title.to_lowercase());
+                        let disc_tag = crate::consoles::parse_disc_info(&remote.file_name)
+                            .disc_number
+                            .unwrap_or(0);
+                        let dedup_key = format!("{}|{}|d{disc_tag}", console, remote.clean_title.to_lowercase());
                         if !Self::matches_filters(&remote, query) || !local_seen.insert(dedup_key) {
                             continue;
                         }
@@ -577,7 +604,10 @@ impl RomSource for ArchiveOrgSource {
 
         for batch in futures_util::future::join_all(futs).await {
             for r in batch {
-                let dedup_key = format!("{}|{}", r.console, r.clean_title.to_lowercase());
+                let disc_tag = crate::consoles::parse_disc_info(&r.file_name)
+                    .disc_number
+                    .unwrap_or(0);
+                let dedup_key = format!("{}|{}|d{disc_tag}", r.console, r.clean_title.to_lowercase());
                 if seen.insert(dedup_key) {
                     results.push(r);
                     if results.len() >= limit {

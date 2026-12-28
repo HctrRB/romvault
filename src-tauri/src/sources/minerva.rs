@@ -374,7 +374,8 @@ impl MinervaSource {
             };
             let so_id = item.get("so_id").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as i32;
             let parsed = parse_rom_filename(&file_name);
-            let dedup = format!("{}|{}", console, parsed.clean_title.to_lowercase());
+            let disc_tag = parsed.disc_number.unwrap_or(0);
+            let dedup = format!("{}|{}|d{disc_tag}", console, parsed.clean_title.to_lowercase());
             if !seen.insert(dedup) {
                 continue;
             }

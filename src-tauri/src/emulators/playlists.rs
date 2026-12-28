@@ -273,6 +273,9 @@ pub fn import_retroarch_playlist(db: &Database, file_path: &Path) -> Result<usiz
                 game_key: String::new(),
                 available_regions: vec![],
                 sources_count: 1,
+                disc_number: parsed.disc_number,
+                disc_total: parsed.disc_total,
+                disc_count: parsed.disc_total.map(|n| n as usize).unwrap_or(1),
             };
             upsert_local_rom(conn, &entry)?;
             imported += 1;
@@ -333,6 +336,9 @@ mod tests {
             game_key: "super mario world".into(),
             available_regions: vec![],
             sources_count: 1,
+            disc_number: None,
+            disc_total: None,
+            disc_count: 1,
         };
         db.with_conn(|c| upsert_local_rom(c, &entry)).unwrap();
 

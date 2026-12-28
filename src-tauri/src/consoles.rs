@@ -46,7 +46,7 @@ pub const CONSOLES: &[ConsoleMeta] = &[
         libretro_repo: "Nintendo_-_Super_Nintendo_Entertainment_System",
         default_core: "snes9x_libretro.so",
         recommended_emulator: "retroarch",
-        default_archive_collections: &["snesromsetcompleate", "MySnesRoms"],
+        default_archive_collections: &["snesromsetcompleate"],
     },
     ConsoleMeta {
         id: "n64",
@@ -131,7 +131,7 @@ pub const CONSOLES: &[ConsoleMeta] = &[
         libretro_repo: "Sega_-_Dreamcast",
         default_core: "flycast_libretro.so",
         recommended_emulator: "retroarch",
-        default_archive_collections: &["ef_SEGA_GDI_USA", "DreamcastSelfBoot", "RedumpSegaDreamcast20160613"],
+        default_archive_collections: &["ef_SEGA_GDI_USA", "RedumpSegaDreamcast20160613"],
     },
     ConsoleMeta {
         id: "ds",
@@ -148,7 +148,7 @@ pub const CONSOLES: &[ConsoleMeta] = &[
         libretro_repo: "Nintendo_-_Nintendo_DS",
         default_core: "melonds_libretro.so",
         recommended_emulator: "retroarch",
-        default_archive_collections: &["pack-roms-nintendo-ds-eu-usa-jap-rabbits-games", "nds_apfix", "6108-pokemon-version-blanche-2-f-frie-nds"],
+        default_archive_collections: &["pack-roms-nintendo-ds-eu-usa-jap-rabbits-games", "6108-pokemon-version-blanche-2-f-frie-nds"],
     },
     ConsoleMeta {
         id: "3ds",
@@ -165,7 +165,7 @@ pub const CONSOLES: &[ConsoleMeta] = &[
         libretro_repo: "Nintendo_-_Nintendo_3DS",
         default_core: "citra_libretro.so",
         recommended_emulator: "azahar",
-        default_archive_collections: &["N3DSEU-Arquivista", "3DS-Redump-2024-Individual-Games-Part1", "3ds-cia-undatted-encrypted"],
+        default_archive_collections: &["N3DSEU-Arquivista", "3DS-Redump-2024-Individual-Games-Part1"],
     },
     ConsoleMeta {
         id: "gbc",
@@ -228,6 +228,57 @@ pub fn detect_console_from_extension(ext: &str) -> Option<&'static str> {
     }
 }
 
+/// Metadatos de disco extraídos de un título o nombre de archivo (PS1, Dreamcast, PS2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiscInfo {
+    pub disc_number: Option<u8>,
+    pub disc_total: Option<u8>,
+    pub is_non_playable: bool,
+}
+
+/// Detecta número de disco (`(Disc 1)`, `(Disc 2 of 4)`, `(CD 1)`, `(Disk 2)`, `Disc 3`)
+/// y marca discos no jugables (`Passport`, `Bonus Disc`, `Demo Disc`, `Soundtrack`, etc.).
+pub fn parse_disc_info(raw: &str) -> DiscInfo {
+    static RE_DISC_OF: OnceLock<Regex> = OnceLock::new();
+    static RE_DISC_SINGLE: OnceLock<Regex> = OnceLock::new();
+
+    let re_of = RE_DISC_OF.get_or_init(|| {
+        Regex::new(r"(?i)(?:\b(?:disc|disk|cd)\s*(\d{1,2})\s*(?:of|/)\s*(\d{1,2})\b)").unwrap()
+    });
+    let re_single = RE_DISC_SINGLE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:disc|disk|cd)\s*(\d{1,2})\b").unwrap()
+    });
+
+    let (disc_number, disc_total) = if let Some(cap) = re_of.captures(raw) {
+        let num = cap[1].parse::<u8>().ok().filter(|&n| n >= 1 && n <= 16);
+        let tot = cap[2].parse::<u8>().ok().filter(|&n| n >= 1 && n <= 16);
+        (num, tot)
+    } else if let Some(cap) = re_single.captures(raw) {
+        let num = cap[1].parse::<u8>().ok().filter(|&n| n >= 1 && n <= 16);
+        (num, None)
+    } else {
+        (None, None)
+    };
+
+    let low = raw.to_lowercase();
+    let is_non_playable = low.contains("passport")
+        || low.contains("bonus disc")
+        || low.contains("bonus cd")
+        || low.contains("bonus disk")
+        || low.contains("demo disc")
+        || low.contains("making of")
+        || low.contains("soundtrack")
+        || low.contains("web browser")
+        || low.contains("promo")
+        || low.contains("sample disc");
+
+    DiscInfo {
+        disc_number,
+        disc_total,
+        is_non_playable,
+    }
+}
+
 /// Información estructurada extraída del nombre de archivo estilo No-Intro / Redump.
 #[derive(Debug, Clone)]
 pub struct ParsedRomName {
@@ -235,6 +286,9 @@ pub struct ParsedRomName {
     pub region: Option<String>,
     pub language: Option<String>,
     pub year: Option<i32>,
+    pub disc_number: Option<u8>,
+    pub disc_total: Option<u8>,
+    pub is_non_playable_disc: bool,
 }
 
 /// Parsea nombres tipo `Super Mario World (USA, Europe) (En,Fr,Es) (Rev 1).sfc`.
@@ -242,10 +296,18 @@ pub fn parse_rom_filename(file_name: &str) -> ParsedRomName {
     static RE_PARENS: OnceLock<Regex> = OnceLock::new();
     static RE_BRACKETS: OnceLock<Regex> = OnceLock::new();
     static RE_YEAR: OnceLock<Regex> = OnceLock::new();
+    static RE_VER: OnceLock<Regex> = OnceLock::new();
+    static RE_TRAIL_FMT: OnceLock<Regex> = OnceLock::new();
 
     let re_parens = RE_PARENS.get_or_init(|| Regex::new(r"\(([^)]+)\)").unwrap());
     let re_brackets = RE_BRACKETS.get_or_init(|| Regex::new(r"\[[^\]]+\]").unwrap());
     let re_year = RE_YEAR.get_or_init(|| Regex::new(r"\b(19[89]\d|20[0-2]\d)\b").unwrap());
+    let re_ver = RE_VER.get_or_init(|| {
+        Regex::new(r"(?i)\s+\b(?:v\d+(?:\.\d+)+\w*|rev\s*[a-z0-9]+)\b").unwrap()
+    });
+    let re_trail_fmt = RE_TRAIL_FMT.get_or_init(|| {
+        Regex::new(r"(?i)\s+\b(?:ISO|ROM)\b$").unwrap()
+    });
 
     // Quitar ruta y extensión
     let base = file_name.rsplit('/').next().unwrap_or(file_name);
@@ -253,6 +315,8 @@ pub fn parse_rom_filename(file_name: &str) -> ParsedRomName {
         Some((s, ext)) if ext.len() <= 5 && !ext.contains(' ') => s,
         _ => base,
     };
+
+    let disc = parse_disc_info(stem);
 
     let mut region = None;
     let mut language = None;
@@ -264,14 +328,15 @@ pub fn parse_rom_filename(file_name: &str) -> ParsedRomName {
 
         if region.is_none() {
             let mapped = match low.as_str() {
-                "u" | "usa" => Some("USA"),
-                "e" | "eur" | "europe" => Some("Europe"),
-                "j" | "jp" | "jpn" | "japan" => Some("Japan"),
+                "u" | "us" | "usa" | "ntsc-u" => Some("USA"),
+                "e" | "eu" | "eur" | "europe" | "pal" => Some("Europe"),
+                "j" | "jp" | "jpn" | "japan" | "ntsc-j" => Some("Japan"),
                 "w" | "world" => Some("World"),
                 "s" | "es" | "spain" => Some("Spain"),
                 "f" | "fr" | "france" => Some("France"),
                 "g" | "de" | "germany" => Some("Germany"),
                 "i" | "it" | "italy" => Some("Italy"),
+                "ue" => Some("USA, Europe"),
                 _ if low.contains("usa") && low.contains("europe") => Some("USA, Europe"),
                 _ if low.contains("usa") => Some("USA"),
                 _ if low.contains("europe") => Some("Europe"),
@@ -308,12 +373,26 @@ pub fn parse_rom_filename(file_name: &str) -> ParsedRomName {
 
     let without_parens = re_parens.replace_all(stem, " ");
     let without_brackets = re_brackets.replace_all(&without_parens, " ");
-    let clean_title = without_brackets
+    let mut cleaned_stage = without_brackets.into_owned();
+    // Cortar paréntesis/corchetes abiertos truncados al final (ej. `Title [E`, `Title (Clon`)
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let (Some(oi), None) = (cleaned_stage.rfind(open), cleaned_stage.rfind(close)) {
+            cleaned_stage.truncate(oi);
+        } else if let (Some(oi), Some(ci)) = (cleaned_stage.rfind(open), cleaned_stage.rfind(close)) {
+            if oi > ci {
+                cleaned_stage.truncate(oi);
+            }
+        }
+    }
+    let without_ver = re_ver.replace_all(&cleaned_stage, " ");
+    let collapsed = without_ver
         .replace('_', " ")
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ")
-        .trim_end_matches('-')
+        .join(" ");
+    let clean_title = re_trail_fmt
+        .replace(&collapsed, "")
+        .trim_end_matches(|c: char| matches!(c, '-' | ':' | ' '))
         .trim()
         .to_string();
 
@@ -326,6 +405,9 @@ pub fn parse_rom_filename(file_name: &str) -> ParsedRomName {
         region,
         language,
         year,
+        disc_number: disc.disc_number,
+        disc_total: disc.disc_total,
+        is_non_playable_disc: disc.is_non_playable,
     }
 }
 
@@ -371,5 +453,26 @@ mod tests {
         for cid in ["snes", "n64", "gba", "ps1", "ps2", "dreamcast", "ds", "3ds", "gbc", "gb"] {
             assert!(get_console(cid).is_some(), "Falta consola {cid}");
         }
+    }
+
+    #[test]
+    fn detecta_discos_multidisco_regiones_eu_y_passport() {
+        let p1 = parse_rom_filename("Shenmue v1.003 (2000)(Sega)(US)(Disc 2 of 4)[!].zip");
+        assert_eq!(p1.region.as_deref(), Some("USA"));
+        assert_eq!(p1.disc_number, Some(2));
+        assert_eq!(p1.disc_total, Some(4));
+        assert!(!p1.is_non_playable_disc);
+
+        let p2 = parse_rom_filename("Shenmue Passport (USA) (Disc 4 of 4).gdi");
+        assert_eq!(p2.disc_number, Some(4));
+        assert!(p2.is_non_playable_disc);
+
+        let p3 = parse_rom_filename("Final Fantasy VII (Europe) (CD 3).chd");
+        assert_eq!(p3.disc_number, Some(3));
+        assert_eq!(p3.region.as_deref(), Some("Europe"));
+
+        let p4 = parse_rom_filename("Andro Dunos 2 (EU).3ds");
+        assert_eq!(p4.region.as_deref(), Some("Europe"));
+        assert_eq!(p4.disc_number, None);
     }
 }
