@@ -22,6 +22,11 @@ pub struct NativeCoreSpec {
 
 /// Directorio autocontenido de núcleos Libretro nativos de ROMVault (`~/.local/share/romvault/cores`).
 pub fn native_cores_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("ROMVAULT_CORES_DIR") {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join(".local/share/romvault/cores")
@@ -70,8 +75,8 @@ pub fn has_dc_bios(bios_dir: &Path) -> bool {
     bios_dir.join("dc/dc_boot.bin").exists() || bios_dir.join("dc_boot.bin").exists()
 }
 
-/// Devuelve el núcleo Libretro nativo embebido óptimo para consolas de alto rendimiento
-/// (Dreamcast, PS2, 3DS, y opcionalmente PS1 CHD vía SwanStation si se solicita).
+/// Devuelve el núcleo Libretro nativo x86_64 embebido óptimo para TODAS las 10 consolas
+/// (JIT/dynarec real, multihilo y OpenGL 4.6 nativo; EmulatorJS WASM queda como respaldo).
 pub fn native_core_for_console(
     console: &str,
     file_name: &str,
@@ -79,6 +84,79 @@ pub fn native_core_for_console(
 ) -> Option<NativeCoreSpec> {
     let low = file_name.to_lowercase();
     match console {
+        "snes" => Some(NativeCoreSpec {
+            console: "snes",
+            core_id: "snes9x",
+            file_name: "snes9x_libretro.so",
+            engine_label: "Snes9x Nativo (Integrado)",
+            uses_hle_fallback: false,
+        }),
+        "n64" => Some(NativeCoreSpec {
+            console: "n64",
+            core_id: "mupen64plus_next",
+            file_name: "mupen64plus_next_libretro.so",
+            engine_label: "Mupen64Plus-Next GL (Integrado · JIT)",
+            uses_hle_fallback: false,
+        }),
+        "gba" => Some(NativeCoreSpec {
+            console: "gba",
+            core_id: "mgba",
+            file_name: "mgba_libretro.so",
+            engine_label: "mGBA Nativo (Integrado)",
+            uses_hle_fallback: false,
+        }),
+        "gb" => Some(NativeCoreSpec {
+            console: "gb",
+            core_id: "gambatte",
+            file_name: "gambatte_libretro.so",
+            engine_label: "Gambatte GB Nativo (Integrado)",
+            uses_hle_fallback: false,
+        }),
+        "gbc" => Some(NativeCoreSpec {
+            console: "gbc",
+            core_id: "gambatte",
+            file_name: "gambatte_libretro.so",
+            engine_label: "Gambatte GBC Nativo (Integrado)",
+            uses_hle_fallback: false,
+        }),
+        "ds" => {
+            if crate::player::has_full_nds_bios(bios_dir) {
+                Some(NativeCoreSpec {
+                    console: "ds",
+                    core_id: "melonds",
+                    file_name: "melonds_libretro.so",
+                    engine_label: "melonDS GL (Integrado · BIOS+JIT)",
+                    uses_hle_fallback: false,
+                })
+            } else {
+                Some(NativeCoreSpec {
+                    console: "ds",
+                    core_id: "desmume",
+                    file_name: "desmume_libretro.so",
+                    engine_label: "DeSmuME GL (Integrado · JIT)",
+                    uses_hle_fallback: true,
+                })
+            }
+        }
+        "ps1" => {
+            if !low.ends_with(".7z") && crate::player::find_retail_ps1_bios(bios_dir).is_some() {
+                Some(NativeCoreSpec {
+                    console: "ps1",
+                    core_id: "swanstation",
+                    file_name: "swanstation_libretro.so",
+                    engine_label: "SwanStation GL (Integrado · PGXP+JIT)",
+                    uses_hle_fallback: false,
+                })
+            } else {
+                Some(NativeCoreSpec {
+                    console: "ps1",
+                    core_id: "pcsx_rearmed",
+                    file_name: "pcsx_rearmed_libretro.so",
+                    engine_label: "PCSX-ReARMed Nativo (Integrado · HLE+JIT)",
+                    uses_hle_fallback: true,
+                })
+            }
+        }
         "dreamcast" => Some(NativeCoreSpec {
             console: "dreamcast",
             core_id: "flycast",
@@ -104,7 +182,7 @@ pub fn native_core_for_console(
                     console: "3ds",
                     core_id: "azahar",
                     file_name: "azahar_libretro.so",
-                    engine_label: "Azahar 3DS GL (Integrado)",
+                    engine_label: "Azahar 3DS GL (Integrado · JIT)",
                     uses_hle_fallback: true,
                 })
             }
@@ -128,32 +206,25 @@ pub fn native_core_for_console(
                 })
             }
         }
-        "ps1" if low.ends_with(".7z") => Some(NativeCoreSpec {
-            console: "ps1",
-            core_id: "pcsx_rearmed",
-            file_name: "pcsx_rearmed_libretro.so",
-            engine_label: "PCSX-ReARMed GL (Integrado · HLE)",
-            uses_hle_fallback: true,
-        }),
-        "ps1" if crate::player::find_retail_ps1_bios(bios_dir).is_some() => Some(NativeCoreSpec {
-            console: "ps1",
-            core_id: "swanstation",
-            file_name: "swanstation_libretro.so",
-            engine_label: "SwanStation GL (Integrado · PGXP HD)",
-            uses_hle_fallback: false,
-        }),
         _ => None,
     }
 }
 
-/// Lista de todos los núcleos nativos embebidos que ROMVault gestiona offline.
+/// Lista de todos los núcleos nativos embebidos que ROMVault gestiona offline para las 10 consolas.
 pub const PRECACHE_NATIVE_CORES: &[&str] = &[
+    "snes9x_libretro.so",
+    "mupen64plus_next_libretro.so",
+    "mgba_libretro.so",
+    "gambatte_libretro.so",
+    "desmume_libretro.so",
+    "melonds_libretro.so",
+    "pcsx_rearmed_libretro.so",
+    "swanstation_libretro.so",
     "flycast_libretro.so",
     "azahar_libretro.so",
     "citra_libretro.so",
     "play_libretro.so",
     "pcsx2_libretro.so",
-    "pcsx_rearmed_libretro.so",
 ];
 
 /// Asegura que un núcleo `.so` de Libretro esté descargado en `~/.local/share/romvault/cores/`.
@@ -288,6 +359,31 @@ fn playable_priority(console: &str, name: &str) -> Option<u8> {
         return None;
     }
     match console {
+        "snes" => {
+            if low.ends_with(".sfc") { Some(100) }
+            else if low.ends_with(".smc") { Some(95) }
+            else { None }
+        }
+        "n64" => {
+            if low.ends_with(".z64") { Some(100) }
+            else if low.ends_with(".n64") { Some(95) }
+            else if low.ends_with(".v64") { Some(90) }
+            else { None }
+        }
+        "gba" => {
+            if low.ends_with(".gba") { Some(100) } else { None }
+        }
+        "gb" => {
+            if low.ends_with(".gb") { Some(100) } else { None }
+        }
+        "gbc" => {
+            if low.ends_with(".gbc") { Some(100) }
+            else if low.ends_with(".gb") { Some(90) }
+            else { None }
+        }
+        "ds" => {
+            if low.ends_with(".nds") { Some(100) } else { None }
+        }
         "dreamcast" => {
             if low.ends_with(".gdi") { Some(100) }
             else if low.ends_with(".chd") { Some(95) }
@@ -329,6 +425,16 @@ fn playable_priority(console: &str, name: &str) -> Option<u8> {
 /// o PS2/3DS comprimidos), extrae su contenido a una carpeta de caché estable y devuelve
 /// la ruta al descriptor jugable (`.gdi`, `.cue`, `.chd`, `.iso`, `.3ds`, `.cci`).
 pub fn prepare_rom_for_native_core(console: &str, rom_path: &Path) -> Result<PathBuf> {
+    prepare_rom_for_native_core_in(console, rom_path, &native_unpacked_cache_dir())
+}
+
+/// Variante parametrizada por directorio de caché (permite aislamiento completo en tests)
+/// con extracción bufferizada (512 KB) y marcador atómico `.rv_complete`.
+pub fn prepare_rom_for_native_core_in(
+    console: &str,
+    rom_path: &Path,
+    cache_root: &Path,
+) -> Result<PathBuf> {
     if !rom_path.exists() {
         return Err(anyhow!("Archivo ROM no encontrado: {}", rom_path.display()));
     }
@@ -361,7 +467,7 @@ pub fn prepare_rom_for_native_core(console: &str, rom_path: &Path) -> Result<Pat
                         base_dir.join(rel)
                     };
                     if disc_path.exists() {
-                        let unpacked = prepare_rom_for_native_core(console, &disc_path)?;
+                        let unpacked = prepare_rom_for_native_core_in(console, &disc_path, cache_root)?;
                         resolved_lines.push(unpacked.to_string_lossy().to_string());
                     }
                 }
@@ -372,7 +478,7 @@ pub fn prepare_rom_for_native_core(console: &str, rom_path: &Path) -> Result<Pat
                         h.update(rl.as_bytes());
                     }
                     let key = hex::encode(h.finalize())[..16].to_string();
-                    let m3u_cache_dir = native_unpacked_cache_dir().join("m3u");
+                    let m3u_cache_dir = cache_root.join("m3u");
                     std::fs::create_dir_all(&m3u_cache_dir)?;
                     let resolved_m3u = m3u_cache_dir.join(format!("{console}_{key}.m3u"));
                     std::fs::write(&resolved_m3u, resolved_lines.join("\n") + "\n")?;
@@ -401,7 +507,8 @@ pub fn prepare_rom_for_native_core(console: &str, rom_path: &Path) -> Result<Pat
     h.update(meta.len().to_le_bytes());
     let key = hex::encode(h.finalize())[..16].to_string();
 
-    let extract_dir = native_unpacked_cache_dir().join(format!("{console}_{key}"));
+    let extract_dir = cache_root.join(format!("{console}_{key}"));
+    let sentinel = extract_dir.join(".rv_complete");
     let find_best_in_dir = |dir: &Path| -> Option<PathBuf> {
         let mut best: Option<(u8, PathBuf)> = None;
         let mut stack = vec![dir.to_path_buf()];
@@ -423,17 +530,22 @@ pub fn prepare_rom_for_native_core(console: &str, rom_path: &Path) -> Result<Pat
         best.map(|(_, p)| p)
     };
 
-    if extract_dir.exists() {
+    if sentinel.exists() {
         if let Some(existing) = find_best_in_dir(&extract_dir) {
             return Ok(existing);
         }
+    } else if extract_dir.exists() {
+        // Extracción previa incompleta o interrumpida: limpiar antes de re-extraer
+        let _ = std::fs::remove_dir_all(&extract_dir);
     }
 
     std::fs::create_dir_all(&extract_dir)?;
 
     if is_zip {
+        use std::io::Write;
         let file = std::fs::File::open(rom_path)?;
-        let mut archive = zip::ZipArchive::new(file)?;
+        let mut archive = zip::ZipArchive::new(std::io::BufReader::with_capacity(512 * 1024, file))?;
+        let mut copy_buf = vec![0u8; 512 * 1024];
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
             let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
@@ -446,16 +558,28 @@ pub fn prepare_rom_for_native_core(console: &str, rom_path: &Path) -> Result<Pat
                 if let Some(parent) = out_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let mut out_f = std::fs::File::create(&out_path)?;
-                std::io::copy(&mut entry, &mut out_f)?;
+                let mut out_f = std::io::BufWriter::with_capacity(
+                    512 * 1024,
+                    std::fs::File::create(&out_path)?,
+                );
+                loop {
+                    let read_n = entry.read(&mut copy_buf)?;
+                    if read_n == 0 {
+                        break;
+                    }
+                    out_f.write_all(&copy_buf[..read_n])?;
+                }
+                out_f.flush()?;
             }
         }
     } else if is_7z {
         extract_7z_native_with_fallback(rom_path, &extract_dir)?;
     }
 
-    find_best_in_dir(&extract_dir)
-        .ok_or_else(|| anyhow!("No se encontró ninguna imagen jugable de {console} dentro del archivo"))
+    let best = find_best_in_dir(&extract_dir)
+        .ok_or_else(|| anyhow!("No se encontró ninguna imagen jugable de {console} dentro del archivo"))?;
+    let _ = std::fs::write(&sentinel, b"ok");
+    Ok(best)
 }
 
 /// Descomprime un archivo `.7z` de forma nativa en Rust puro (`sevenz-rust2`),
@@ -531,10 +655,11 @@ mod tests {
             zw.write_all(b"DATA").unwrap();
             zw.finish().unwrap();
         }
-        let out = prepare_rom_for_native_core("dreamcast", &zip_path).unwrap();
+        let cache_dir = dir.path().join("unpacked_cache");
+        let out = prepare_rom_for_native_core_in("dreamcast", &zip_path, &cache_dir).unwrap();
         assert!(out.to_string_lossy().ends_with("game.gdi"));
         assert!(out.parent().unwrap().join("track01.bin").exists());
-        let _ = std::fs::remove_dir_all(out.parent().unwrap());
+        assert!(out.parent().unwrap().join(".rv_complete").exists());
     }
 
     #[test]
@@ -546,9 +671,9 @@ mod tests {
         let archive = dir.path().join("game.7z");
         sevenz_rust2::compress_to_path(&src_dir, &archive).unwrap();
 
-        let out = prepare_rom_for_native_core("ps2", &archive).unwrap();
+        let cache_dir = dir.path().join("unpacked_cache");
+        let out = prepare_rom_for_native_core_in("ps2", &archive, &cache_dir).unwrap();
         assert!(out.to_string_lossy().ends_with("game.iso"));
         assert_eq!(std::fs::read(&out).unwrap(), b"ISO9660-TEST-PAYLOAD-1234567890");
-        let _ = std::fs::remove_dir_all(out.parent().unwrap());
     }
 }

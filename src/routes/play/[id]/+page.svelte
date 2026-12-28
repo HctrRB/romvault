@@ -114,6 +114,14 @@
 	let inputInFlight = false;
 	let pendingInputLine: string | null = null;
 
+	const NATIVE_GAME_CODES = new Set([
+		'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+		'KeyW', 'KeyA', 'KeyS', 'KeyD',
+		'KeyZ', 'KeyX', 'KeyJ', 'KeyK', 'KeyU', 'KeyI',
+		'KeyQ', 'KeyE', 'Digit1', 'Digit3',
+		'Enter', 'ShiftRight', 'Backspace'
+	]);
+
 	let dlTask = $derived(
 		rom ? downloadsState.items.find((d) => d.rom_id === rom!.id) : undefined
 	);
@@ -326,10 +334,11 @@
 		const resLoc = gl.getUniformLocation(prog, 'u_res');
 		let texW = 0;
 		let texH = 0;
+		let texIs565 = false;
 		let lastSharp = false;
 
 		return {
-			draw(w: number, h: number, flipY: boolean, filter: VideoFilter, rgba: Uint8Array) {
+			draw(w: number, h: number, flipY: boolean, isRgb565: boolean, filter: VideoFilter, pixels: Uint8Array) {
 				if (canvas.width !== w || canvas.height !== h) {
 					canvas.width = w;
 					canvas.height = h;
@@ -343,12 +352,29 @@
 					gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, mode);
 					lastSharp = wantSharp;
 				}
-				if (texW !== w || texH !== h) {
-					gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-					texW = w;
-					texH = h;
+				const realloc = texW !== w || texH !== h || texIs565 !== isRgb565;
+				if (isRgb565) {
+					const view16 =
+						pixels.byteOffset % 2 === 0
+							? new Uint16Array(pixels.buffer, pixels.byteOffset, w * h)
+							: new Uint16Array(pixels.slice().buffer);
+					if (realloc) {
+						gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, w, h, 0, gl.RGB, gl.UNSIGNED_SHORT_5_6_5, view16);
+						texW = w;
+						texH = h;
+						texIs565 = true;
+					} else {
+						gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGB, gl.UNSIGNED_SHORT_5_6_5, view16);
+					}
 				} else {
-					gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+					if (realloc) {
+						gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+						texW = w;
+						texH = h;
+						texIs565 = false;
+					} else {
+						gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+					}
 				}
 				gl.uniform1f(flipLoc, flipY ? 1.0 : 0.0);
 				gl.uniform1f(crtLoc, filter === 'crt' ? 1.0 : 0.0);
@@ -365,6 +391,69 @@
 		const renderer = setupWebGlRenderer(canvas);
 		const ctx2d = renderer ? null : canvas.getContext('2d');
 
+		// Presentación desacoplada a VSync vía RAF (evita frenar el lector TCP y elimina renders redundantes)
+		let presentBuf = new Uint8Array(0);
+		let presentLen = 0;
+		let presentW = 0;
+		let presentH = 0;
+		let presentFlipY = false;
+		let present565 = false;
+		let presentSeq = 0;
+		let drawnSeq = 0;
+		let presentRaf: number | null = null;
+
+		const flushPresent = () => {
+			presentRaf = null;
+			if (ctrl.signal.aborted || presentSeq === drawnSeq || presentLen === 0) return;
+			drawnSeq = presentSeq;
+			const pixels = presentBuf.subarray(0, presentLen);
+			if (renderer) {
+				renderer.draw(presentW, presentH, presentFlipY, present565, videoFilter, pixels);
+			} else if (ctx2d) {
+				if (canvas.width !== presentW || canvas.height !== presentH) {
+					canvas.width = presentW;
+					canvas.height = presentH;
+				}
+				const copy = new Uint8ClampedArray(presentW * presentH * 4);
+				if (present565) {
+					const v16 =
+						pixels.byteOffset % 2 === 0
+							? new Uint16Array(pixels.buffer, pixels.byteOffset, presentW * presentH)
+							: new Uint16Array(pixels.slice().buffer);
+					for (let r = 0; r < presentH; r++) {
+						const srcRow = presentFlipY ? presentH - 1 - r : r;
+						let si = srcRow * presentW;
+						let di = r * presentW * 4;
+						for (let c = 0; c < presentW; c++, si++, di += 4) {
+							const p = v16[si];
+							copy[di] = ((p >> 11) & 0x1f) * 255 / 31;
+							copy[di + 1] = ((p >> 5) & 0x3f) * 255 / 63;
+							copy[di + 2] = (p & 0x1f) * 255 / 31;
+							copy[di + 3] = 255;
+						}
+					}
+				} else {
+					const rowBytes = presentW * 4;
+					if (presentFlipY) {
+						for (let r = 0; r < presentH; r++) {
+							const srcStart = (presentH - 1 - r) * rowBytes;
+							copy.set(pixels.subarray(srcStart, srcStart + rowBytes), r * rowBytes);
+						}
+					} else {
+						copy.set(pixels);
+					}
+				}
+				ctx2d.putImageData(new ImageData(copy, presentW, presentH), 0, 0);
+			}
+		};
+
+		ctrl.signal.addEventListener('abort', () => {
+			if (presentRaf != null) {
+				cancelAnimationFrame(presentRaf);
+				presentRaf = null;
+			}
+		});
+
 		void (async () => {
 			try {
 				const resp = await fetch(`${baseUrl}/native/stream`, {
@@ -374,49 +463,63 @@
 				if (!resp.ok || !resp.body) return;
 				const reader = resp.body.getReader();
 
-				let pending: Uint8Array = new Uint8Array(0);
-				const appendChunk = (chunk: Uint8Array) => {
-					if (pending.length === 0) {
-						pending = chunk;
-						return;
-					}
-					const merged = new Uint8Array(pending.length + chunk.length);
-					merged.set(pending, 0);
-					merged.set(chunk, pending.length);
-					pending = merged;
+				// Buffer reutilizable preasignado (soporta RGBA 32-bit y RGB565 16-bit con 0 GC)
+				let staging = new Uint8Array(6 * 1024 * 1024);
+				let writeLen = 0;
+				let dv = new DataView(staging.buffer);
+
+				const ensureCapacity = (needed: number) => {
+					if (needed <= staging.length) return;
+					let nextCap = staging.length;
+					while (nextCap < needed) nextCap = Math.min(nextCap * 2, 24 * 1024 * 1024);
+					if (nextCap < needed) nextCap = needed;
+					const grown = new Uint8Array(nextCap);
+					if (writeLen > 0) grown.set(staging.subarray(0, writeLen), 0);
+					staging = grown;
+					dv = new DataView(staging.buffer);
 				};
 
 				while (!ctrl.signal.aborted) {
 					const { done, value } = await reader.read();
 					if (done) break;
 					if (value && value.length > 0) {
-						appendChunk(value);
+						ensureCapacity(writeLen + value.length);
+						staging.set(value, writeLen);
+						writeLen += value.length;
 					}
 
-					// Consumir todos los frames completos y dibujar el más reciente
+					// Consumir todos los frames completos sin copiar y presentar solo el más reciente en VSync
 					let offset = 0;
-					let latestFrame: { w: number; h: number; aspect: number; flipY: boolean; rgba: Uint8Array } | null = null;
-					while (pending.length - offset >= 16) {
-						const dv = new DataView(pending.buffer, pending.byteOffset + offset, 16);
-						const w = dv.getUint32(0, true);
-						const h = dv.getUint32(4, true);
-						const aspectX1000 = dv.getUint32(8, true);
-						const flags = dv.getUint32(12, true);
-						const frameBytes = w * h * 4;
+					let latestFrame: {
+						w: number;
+						h: number;
+						aspect: number;
+						flipY: boolean;
+						isRgb565: boolean;
+						pixels: Uint8Array;
+					} | null = null;
+					while (writeLen - offset >= 16) {
+						const w = dv.getUint32(offset, true);
+						const h = dv.getUint32(offset + 4, true);
+						const aspectX1000 = dv.getUint32(offset + 8, true);
+						const flags = dv.getUint32(offset + 12, true);
+						const isRgb565 = (flags & 2) !== 0;
+						const frameBytes = w * h * (isRgb565 ? 2 : 4);
 						if (w === 0 || h === 0 || frameBytes > 16 * 1024 * 1024) {
-							offset = pending.length;
+							offset = writeLen;
 							break;
 						}
-						if (pending.length - offset < 16 + frameBytes) {
+						if (writeLen - offset < 16 + frameBytes) {
 							break;
 						}
-						const rgba = pending.subarray(offset + 16, offset + 16 + frameBytes);
+						const pixels = staging.subarray(offset + 16, offset + 16 + frameBytes);
 						latestFrame = {
 							w,
 							h,
 							aspect: aspectX1000 >= 500 ? aspectX1000 / 1000 : w / Math.max(1, h),
 							flipY: (flags & 1) !== 0,
-							rgba
+							isRgb565,
+							pixels
 						};
 						offset += 16 + frameBytes;
 					}
@@ -433,35 +536,27 @@
 						if (Math.abs(nativeAspect - latestFrame.aspect) > 0.01) {
 							nativeAspect = latestFrame.aspect;
 						}
-						if (renderer) {
-							renderer.draw(
-								latestFrame.w,
-								latestFrame.h,
-								latestFrame.flipY,
-								videoFilter,
-								latestFrame.rgba
-							);
-						} else if (ctx2d) {
-							if (canvas.width !== latestFrame.w || canvas.height !== latestFrame.h) {
-								canvas.width = latestFrame.w;
-								canvas.height = latestFrame.h;
-							}
-							const rowBytes = latestFrame.w * 4;
-							const copy = new Uint8ClampedArray(latestFrame.rgba.length);
-							if (latestFrame.flipY) {
-								for (let r = 0; r < latestFrame.h; r++) {
-									const srcStart = (latestFrame.h - 1 - r) * rowBytes;
-									copy.set(latestFrame.rgba.subarray(srcStart, srcStart + rowBytes), r * rowBytes);
-								}
-							} else {
-								copy.set(latestFrame.rgba);
-							}
-							ctx2d.putImageData(new ImageData(copy, latestFrame.w, latestFrame.h), 0, 0);
+						if (presentBuf.length < latestFrame.pixels.length) {
+							presentBuf = new Uint8Array(latestFrame.pixels.length);
+						}
+						presentBuf.set(latestFrame.pixels, 0);
+						presentLen = latestFrame.pixels.length;
+						presentW = latestFrame.w;
+						presentH = latestFrame.h;
+						presentFlipY = latestFrame.flipY;
+						present565 = latestFrame.isRgb565;
+						presentSeq++;
+						if (presentRaf == null) {
+							presentRaf = requestAnimationFrame(flushPresent);
 						}
 					}
 
 					if (offset > 0) {
-						pending = offset < pending.length ? pending.slice(offset) : new Uint8Array(0);
+						const rem = writeLen - offset;
+						if (rem > 0) {
+							staging.copyWithin(0, offset, writeLen);
+						}
+						writeLen = rem;
 					}
 				}
 			} catch (err) {
@@ -795,7 +890,8 @@
 		loadState(id);
 
 		const poll = setInterval(async () => {
-			if (!info || info.is_downloaded) {
+			if (!info) return;
+			if (info.is_downloaded) {
 				clearInterval(poll);
 				return;
 			}
@@ -830,18 +926,13 @@
 				void toggleAppFullscreen();
 				return;
 			}
-			const gameCodes = new Set([
-				'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
-				'KeyW', 'KeyA', 'KeyS', 'KeyD',
-				'KeyZ', 'KeyX', 'KeyJ', 'KeyK', 'KeyU', 'KeyI',
-				'KeyQ', 'KeyE', 'Digit1', 'Digit3',
-				'Enter', 'ShiftRight', 'Backspace'
-			]);
-			if (gameCodes.has(ev.code)) {
+			if (NATIVE_GAME_CODES.has(ev.code)) {
 				ev.preventDefault();
 				ev.stopPropagation();
-				pressedKeys.add(ev.code);
-				computeAndSendNativeInput();
+				if (!pressedKeys.has(ev.code)) {
+					pressedKeys.add(ev.code);
+					computeAndSendNativeInput();
+				}
 			}
 		};
 
@@ -862,13 +953,39 @@
 			}
 		};
 
+		const hasConnectedGamepad = () => {
+			try {
+				const pads = navigator.getGamepads?.() ?? [];
+				return Array.from(pads).some((p) => p && p.connected);
+			} catch {
+				return false;
+			}
+		};
+
+		// Solo ejecutar RAF de mando si hay un mando conectado (0% CPU en teclado/WASM)
 		const tickGamepad = () => {
+			if (!hasConnectedGamepad()) {
+				inputRafId = null;
+				return;
+			}
 			if (info?.engine_type === 'native' && nativeRunning) {
 				computeAndSendNativeInput();
 			}
 			inputRafId = requestAnimationFrame(tickGamepad);
 		};
-		inputRafId = requestAnimationFrame(tickGamepad);
+		const ensureGamepadRaf = () => {
+			if (inputRafId == null && hasConnectedGamepad()) {
+				inputRafId = requestAnimationFrame(tickGamepad);
+			}
+		};
+		const onGamepadConnected = () => ensureGamepadRaf();
+		const onGamepadDisconnected = () => {
+			if (!hasConnectedGamepad() && inputRafId != null) {
+				cancelAnimationFrame(inputRafId);
+				inputRafId = null;
+			}
+		};
+		ensureGamepadRaf();
 
 		const onMsg = (ev: MessageEvent) => {
 			const data = ev.data;
@@ -943,6 +1060,8 @@
 		window.addEventListener('keydown', onKeyDown, true);
 		window.addEventListener('keyup', onKeyUp, true);
 		window.addEventListener('blur', onBlur);
+		window.addEventListener('gamepadconnected', onGamepadConnected);
+		window.addEventListener('gamepaddisconnected', onGamepadDisconnected);
 		revealHud();
 
 		return () => {
@@ -954,6 +1073,8 @@
 			window.removeEventListener('keydown', onKeyDown, true);
 			window.removeEventListener('keyup', onKeyUp, true);
 			window.removeEventListener('blur', onBlur);
+			window.removeEventListener('gamepadconnected', onGamepadConnected);
+			window.removeEventListener('gamepaddisconnected', onGamepadDisconnected);
 			unlistenNative?.();
 			stopNativeVideoStream();
 			if (info?.engine_type === 'native' && nativeRunning) {

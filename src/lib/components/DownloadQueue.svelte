@@ -61,19 +61,22 @@
 	</div>
 
 	<div class="flex-1 space-y-2.5 overflow-y-auto p-4">
-		{#if downloadsState.items.length === 0}
+		{#if !downloadsState.drawerOpen}
+			<!-- Lista diferida hasta abrir el cajón para no montar 100 tarjetas ocultas -->
+		{:else if downloadsState.items.length === 0}
 			<div class="flex h-48 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-white/[0.1] text-center text-zinc-500">
 				<Icon name="download" size={26} class="text-zinc-600" />
 				<p class="text-sm font-medium">{t('downloads.emptyQueue')}</p>
 			</div>
 		{:else}
 			{#each downloadsState.items as task (task.id)}
+				{@const taskCover = resolveMediaSrc(task.boxart_local, task.boxart_url)}
 				<div class="rounded-lg border border-white/[0.08] bg-[#111114] p-3.5">
 					<div class="flex gap-3">
 						<div class="h-16 w-12 shrink-0 overflow-hidden rounded-md border border-white/[0.06] bg-[#0a0a0d]">
-							{#if resolveMediaSrc(task.boxart_local, task.boxart_url)}
+							{#if taskCover}
 								<img
-									src={resolveMediaSrc(task.boxart_local, task.boxart_url)}
+									src={taskCover}
 									alt={task.title}
 									loading="lazy"
 									decoding="async"

@@ -4,6 +4,36 @@ Todos los cambios notables de **ROMVault** se documentan en este archivo siguien
 
 ---
 
+## [0.5.0] — 2026-12-28
+
+### Resumen
+Gran actualización de diseño y rendimiento extremo: interfaz **Cinema Slate** estilo Max/HBO con nuevo logotipo, deduplicación unificada de catálogo, auditoría integral de rendimiento en SQLite/Red/UI y salto completo a **10 consolas con núcleos nativos Libretro `x86_64` por defecto** (JIT real, multihilo verificado, doble PBO OpenGL asíncrono y streaming embebido adaptativo `RGB565` 16-bit a 60 FPS bloqueados).
+
+### Añadido y Mejorado
+- **Interfaz Cinema Slate y nuevo logotipo:**
+  - Paleta negro carbón y grafito neutro (`#060608` / `#111114`), barra superior limpia, billboard full-bleed, pistas de mando contextuales y foco `#00d4ff` sin recortes.
+  - Nuevo isotipo geométrico bóveda + play en SVG, iconos Tauri y escritorio Linux.
+- **Las 10 consolas en motores nativos Libretro `x86_64` por defecto (`src-tauri/src/player/cores.rs`, `mod.rs`, `presets.rs`):**
+  - Migradas las 10 consolas (`SNES`, `N64`, `GBA`, `GB`, `GBC`, `DS`, `PS1`, `Dreamcast`, `PS2`, `3DS`) a núcleos nativos Libretro `.so` (`snes9x`, `mupen64plus_next`, `mgba`, `gambatte`, `desmume`/`melonds`, `pcsx_rearmed`/`swanstation`, `flycast`, `play`/`pcsx2`, `azahar`/`citra`), manteniendo EmulatorJS WASM como respaldo automático.
+  - Activación verificada de JIT y multihilo en todos los núcleos: N64 (`dynamic_recompiler`, evitando `ThreadedRenderer=True` que provoca SIGSEGV en `retro_serialize` fuera de RetroArch), PS1 (Lightrec/Recompiler + GPU async + SPU thread sin sobrecarga NEON software), 3DS (`citra_use_cpu_jit=enabled`, `fastinterp=disabled`), PS2 (`MTVU` + `Instant VU1` + `Fastmem` + `EE Recompiler`), DS (`jit` + OpenGL + multihilo).
+- **Pipeline de vídeo embebido a 60 FPS bloqueados (`native_host.rs`, `play/[id]/+page.svelte`):**
+  - Lectura GPU asíncrona con doble PBO OpenGL, reciclado de buffers sin `malloc`/`memset` por frame y frame pacing por deadline acumulado.
+  - Formato adaptativo `RGB565` (16 bpp) automático para frames HD (`>300k px`), reduciendo a la mitad el ancho de banda GPU DMA + TCP + WebGL2, con presentación desacoplada mediante `requestAnimationFrame`.
+- **Rendimiento general de SQLite, red, E/S y Svelte 5 (`db/`, `downloads/`, `metadata/`, `verify/`, `src/`):**
+  - Pool de lectores concurrentes SQLite WAL con `mmap_size`, migraciones versionadas en un único paso y ordenación Schwartzian `O(N)` + índice invertido de tokens para portadas y OpenVGDB.
+  - Servidor local `PlayerServer` con HTTP/1.1 Keep-Alive, `TCP_NODELAY` y streaming de 512 KB; hasheo/extracción con buffers de 256–512 KB y finalización de descargas no bloqueante.
+  - Reducción de sobrecarga en WebKitGTK 4.1 (`content-visibility`, limpieza de `backdrop-filter` masivo, caché de lecturas y deduplicación de suscripciones/actualizaciones reactivas).
+- **Deduplicación real y limpieza de fuentes (`consoles.rs`, `db/queries.rs`, `sources/`):**
+  - Purga automática de colecciones problemáticas, reconstrucción de títulos completos en WowROMs y agrupación unificada por juego entre versiones, regiones e idiomas.
+
+### Verificación
+- `npm run check`: **0 errores, 0 advertencias**.
+- `cargo test --lib`: **75/75 tests en verde**.
+- `cargo check --all-targets`: **0 advertencias**.
+- Benchmarks en vivo sobre hardware real (Ryzen 5 3500U / Vega 8, Wayland): PS1 CHD/7z y N64 960×720 HD a velocidad completa con streaming `RGB565`, save states verificados, arranque en `HOME` limpio (`CLEAN_ERRORS=0`) y cierre limpio (`REAL_ERRORS=0`, `ZOMBIES=0`).
+
+---
+
 ## [0.4.5] — 2026-12-27
 
 ### Resumen

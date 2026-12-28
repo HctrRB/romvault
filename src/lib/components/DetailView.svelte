@@ -280,14 +280,10 @@
 				<div class="overflow-hidden rounded-xl border border-white/[0.08] bg-[#111114] shadow-2xl">
 					{#if boxSrc && !imgFailed}
 						<div class="relative aspect-[3/4] w-full overflow-hidden bg-[#0a0a0d]">
-							<img
-								src={boxSrc}
-								alt=""
-								aria-hidden="true"
-								decoding="async"
-								class="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-18 blur-lg"
-							/>
-							<div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/20 via-transparent to-black/70"></div>
+							<div
+								class="pointer-events-none absolute inset-0"
+								style="background: radial-gradient(circle at 50% 40%, rgba(255,255,255,0.06), rgba(10,10,13,0.95) 75%);"
+							></div>
 							<img
 								src={boxSrc}
 								alt={rom.clean_title}
@@ -303,7 +299,7 @@
 										})
 										.catch(() => {});
 								}}
-								class="relative z-10 h-full w-full object-contain p-3 drop-shadow-[0_16px_28px_rgba(0,0,0,0.85)]"
+								class="relative z-10 h-full w-full object-contain p-3"
 							/>
 						</div>
 					{:else}

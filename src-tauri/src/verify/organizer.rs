@@ -70,9 +70,13 @@ pub fn normalize_rom_archive_on_disk(console: &str, file_path: &Path) -> Result<
                 let target_path = parent.join(&safe_inner);
                 let tmp_path = parent.join(format!(".{safe_inner}.tmp_rv"));
                 {
+                    use std::io::Write;
                     let mut entry = archive.by_index(idx)?;
-                    let mut out = std::fs::File::create(&tmp_path)?;
-                    if let Err(e) = std::io::copy(&mut entry, &mut out) {
+                    let mut out = std::io::BufWriter::with_capacity(
+                        512 * 1024,
+                        std::fs::File::create(&tmp_path)?,
+                    );
+                    if let Err(e) = std::io::copy(&mut entry, &mut out).and_then(|_| out.flush()) {
                         drop(out);
                         let _ = std::fs::remove_file(&tmp_path);
                         return Err(e.into());

@@ -712,15 +712,7 @@ impl DownloadManager {
                                 });
                             }
 
-                            // Metadatos y portada en caché local (usando cliente rápido de metadatos)
-                            let _ = enrich_rom_metadata_with_client(
-                                &manager.meta_client,
-                                &manager.db,
-                                &config,
-                                &task.rom_id,
-                            )
-                            .await;
-
+                            // Marcar y notificar descarga completada AL INSTANTE para que "Jugar 1-clic" arranque sin esperas
                             let _ = manager.db.with_conn(|conn| {
                                 update_download_progress(
                                     conn,
@@ -736,6 +728,21 @@ impl DownloadManager {
                                 Ok(())
                             });
                             manager.emit_task(&app, "download-completed", &download_id);
+
+                            // Enriquecer portada y metadatos en segundo plano sin bloquear el arranque del juego
+                            let bg_meta_client = manager.meta_client.clone();
+                            let bg_meta_db = manager.db.clone();
+                            let bg_meta_cfg = config.clone();
+                            let bg_rom_id = task.rom_id.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = enrich_rom_metadata_with_client(
+                                    &bg_meta_client,
+                                    &bg_meta_db,
+                                    &bg_meta_cfg,
+                                    &bg_rom_id,
+                                )
+                                .await;
+                            });
                             mirror_succeeded = true;
                             completed_ok = true;
                             break;
@@ -1220,7 +1227,7 @@ where
         content_len
     };
 
-    let mut file = if resumed {
+    let raw_file = if resumed {
         OpenOptions::new().create(true).append(true).open(part_path).await?
     } else {
         OpenOptions::new()
@@ -1230,6 +1237,7 @@ where
             .open(part_path)
             .await?
     };
+    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, raw_file);
 
     on_progress(downloaded, total, 0, None);
 
@@ -1614,7 +1622,12 @@ mod tests {
         let part = dir.path().join("game.iso.part");
         let dest = dir.path().join("game.iso");
         let url = format!("http://127.0.0.1:{port}/game.iso");
-        let client = build_download_http_client();
+        let client = Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
 
         // Primer intento se corta en 8192 bytes y preserva .part

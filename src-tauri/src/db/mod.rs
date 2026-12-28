@@ -2,15 +2,23 @@ pub mod queries;
 pub mod schema;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
-/// Contenedor compartido y thread-safe de la conexión SQLite.
+/// Versión actual de migraciones de mantenimiento one-shot (evita escanear toda la tabla en cada arranque).
+const MAINTENANCE_VERSION: &str = "5";
+
+/// Contenedor compartido y thread-safe de SQLite en modo WAL:
+/// 1 conexión de escritura + pool de conexiones de solo lectura para que la UI jamás se bloquee
+/// mientras el preload o el gestor de descargas escribe en segundo plano.
 #[derive(Clone)]
 pub struct Database {
-    conn: Arc<Mutex<Connection>>,
+    writer: Arc<Mutex<Connection>>,
+    readers: Arc<Vec<Mutex<Connection>>>,
+    reader_rr: Arc<AtomicUsize>,
 }
 
 impl Database {
@@ -20,10 +28,38 @@ impl Database {
         }
         let mut conn = Connection::open(path)?;
         schema::init_schema(&conn)?;
-        let _ = queries::backfill_game_keys(&mut conn);
-        let _ = queries::recompute_all_game_keys(&mut conn);
+
+        // Ejecutar migraciones pesadas de limpieza/normalización solo una vez por versión de esquema
+        let current_v = queries::get_setting_kv(&conn, "maintenance_version")
+            .ok()
+            .flatten();
+        if current_v.as_deref() != Some(MAINTENANCE_VERSION) {
+            let _ = schema::purge_wowroms_junk(&conn);
+            let _ = queries::backfill_game_keys(&mut conn);
+            let _ = queries::recompute_all_game_keys(&mut conn);
+            let _ = queries::set_setting_kv(&conn, "maintenance_version", MAINTENANCE_VERSION);
+        }
+
+        // Pool de 3 lectores concurrentes en WAL (si falla abrir en RO, cae limpiamente al writer)
+        let mut readers_vec = Vec::with_capacity(3);
+        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        for _ in 0..3 {
+            if let Ok(rconn) = Connection::open_with_flags(path, ro_flags) {
+                let _ = rconn.execute_batch(
+                    "PRAGMA busy_timeout = 5000;
+                     PRAGMA query_only = ON;
+                     PRAGMA cache_size = -16000;
+                     PRAGMA temp_store = MEMORY;
+                     PRAGMA mmap_size = 134217728;",
+                );
+                readers_vec.push(Mutex::new(rconn));
+            }
+        }
+
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            writer: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(readers_vec),
+            reader_rr: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -32,8 +68,33 @@ impl Database {
         let conn = Connection::open_in_memory()?;
         schema::init_schema(&conn)?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            writer: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(Vec::new()),
+            reader_rr: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// Ejecuta una consulta de solo lectura sin bloquearse contra escrituras concurrentes (WAL).
+    pub fn with_read_conn<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&Connection) -> Result<R>,
+    {
+        if !self.readers.is_empty() {
+            let len = self.readers.len();
+            let start = self.reader_rr.fetch_add(1, Ordering::Relaxed) % len;
+            // Intentar primero un lector libre sin esperar (lock-free fast path)
+            for offset in 0..len {
+                let idx = (start + offset) % len;
+                if let Ok(guard) = self.readers[idx].try_lock() {
+                    return f(&guard);
+                }
+            }
+            let guard = self.readers[start]
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Bloqueo de lector SQLite envenenado"))?;
+            return f(&guard);
+        }
+        self.with_conn(f)
     }
 
     pub fn with_conn<F, R>(&self, f: F) -> Result<R>
@@ -41,7 +102,7 @@ impl Database {
         F: FnOnce(&Connection) -> Result<R>,
     {
         let guard = self
-            .conn
+            .writer
             .lock()
             .map_err(|_| anyhow::anyhow!("Bloqueo de base de datos envenenado"))?;
         f(&guard)
@@ -52,7 +113,7 @@ impl Database {
         F: FnOnce(&mut Connection) -> Result<R>,
     {
         let mut guard = self
-            .conn
+            .writer
             .lock()
             .map_err(|_| anyhow::anyhow!("Bloqueo de base de datos envenenado"))?;
         f(&mut guard)

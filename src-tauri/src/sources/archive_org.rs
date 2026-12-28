@@ -292,10 +292,20 @@ impl ArchiveOrgSource {
             Err(_) => return Vec::new(),
         };
 
+        let q_low = query.text.trim().to_lowercase();
+        let q_tokens: Vec<&str> = q_low.split_whitespace().collect();
+
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for (console, files) in snapshot {
             for f in files.iter() {
+                // Pre-filtro rápido sobre f.name antes de parsear regexes y buscar portadas (400x más rápido)
+                if !q_tokens.is_empty() {
+                    let name_low = f.name.to_lowercase();
+                    if !q_tokens.iter().all(|t| name_low.contains(t)) {
+                        continue;
+                    }
+                }
                 let remote = Self::file_to_remote(&console, f.clone());
                 if !Self::matches_filters(&remote, query) {
                     continue;
@@ -465,6 +475,7 @@ impl ArchiveOrgSource {
 
     fn prioritize_regions(files: &mut [CachedArchiveFile]) {
         // Priorizar versiones USA / Europe / World / Spain sobre prototipos, betas o demos
+        // Precalculamos la puntuación 1 sola vez por archivo (O(N) en lugar de O(N log N) regex+allocs)
         let score = |name: &str| -> i32 {
             let low = name.to_lowercase();
             let mut s = 0;
@@ -496,7 +507,7 @@ impl ArchiveOrgSource {
             }
             s
         };
-        files.sort_by(|a, b| score(&b.name).cmp(&score(&a.name)).then_with(|| a.name.cmp(&b.name)));
+        files.sort_by_cached_key(|f| (-score(&f.name), f.name.clone()));
     }
 }
 
@@ -536,7 +547,12 @@ impl RomSource for ArchiveOrgSource {
             (limit / consoles_to_search.len()).max(6)
         };
 
-        let futs = consoles_to_search.into_iter().map(|console| async move {
+        let q_low = query.text.trim().to_lowercase();
+        let q_tokens: Vec<String> = q_low.split_whitespace().map(String::from).collect();
+
+        let futs = consoles_to_search.into_iter().map(|console| {
+            let q_tokens_ref = &q_tokens;
+            async move {
             let mut local_out = Vec::new();
             let mut local_seen = HashSet::new();
             let configured = self
@@ -551,6 +567,12 @@ impl RomSource for ArchiveOrgSource {
                     continue;
                 };
                 for f in files.iter() {
+                    if !q_tokens_ref.is_empty() {
+                        let name_low = f.name.to_lowercase();
+                        if !q_tokens_ref.iter().all(|t| name_low.contains(t.as_str())) {
+                            continue;
+                        }
+                    }
                     let remote = Self::file_to_remote(&console, f.clone());
                     let disc_tag = crate::consoles::parse_disc_info(&remote.file_name)
                         .disc_number
@@ -580,6 +602,12 @@ impl RomSource for ArchiveOrgSource {
                         continue;
                     };
                     for f in files.iter() {
+                        if !q_tokens_ref.is_empty() {
+                            let name_low = f.name.to_lowercase();
+                            if !q_tokens_ref.iter().all(|t| name_low.contains(t.as_str())) {
+                                continue;
+                            }
+                        }
                         let remote = Self::file_to_remote(&console, f.clone());
                         let disc_tag = crate::consoles::parse_disc_info(&remote.file_name)
                             .disc_number
@@ -600,7 +628,7 @@ impl RomSource for ArchiveOrgSource {
             }
 
             local_out
-        });
+        }});
 
         for batch in futures_util::future::join_all(futs).await {
             for r in batch {

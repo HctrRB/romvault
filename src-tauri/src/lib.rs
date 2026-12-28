@@ -22,9 +22,10 @@ use crate::db::queries::{
     clear_local_rom_file, deduplicate_rom_entries, enrich_rom_with_group, get_discs_for_rom,
     get_downloaded_roms, get_downloading_roms, get_favorite_roms,
     get_game_variants as db_get_game_variants, get_library_stats, get_recent_roms, get_rom_by_id,
-    get_roms_by_console, optimize_database, paginate_rom_entries, prune_missing_local_files,
-    purge_expired_caches, query_roms, query_roms_all, recompute_all_game_keys, sort_rom_entries,
-    toggle_favorite as db_toggle_favorite, upsert_remote_roms_batch,
+    get_roms_by_console, get_setting_kv, optimize_database, paginate_rom_entries,
+    prune_missing_local_files, purge_expired_caches, query_roms, query_roms_all, set_setting_kv,
+    sort_rom_entries, toggle_favorite as db_toggle_favorite, upsert_remote_roms_batch,
+    upsert_remote_roms_batch_count,
 };
 use crate::db::Database;
 use crate::downloads::DownloadManager;
@@ -156,7 +157,7 @@ fn get_consoles() -> Vec<ConsoleMeta> {
 #[tauri::command]
 async fn get_stats(state: State<'_, AppState>) -> Result<LibraryStats, String> {
     let db = state.db.clone();
-    run_blocking(move || db.with_conn(get_library_stats).map_err(|e| e.to_string())).await
+    run_blocking(move || db.with_read_conn(get_library_stats).map_err(|e| e.to_string())).await
 }
 
 #[tauri::command]
@@ -185,11 +186,11 @@ fn get_effective_core_options(
         find_bios_for_console(&bios_dir, &console).is_some()
     };
 
-    if let Some((wasm_core, _)) = ejs_core_for_console_and_file(&console, "", has_bios) {
-        return build_wasm_options(&console, wasm_core, &emu_cfg);
-    }
     if let Some(spec) = native_core_for_console(&console, "", &bios_dir) {
         return build_native_options(&console, spec.core_id, &bios_dir, &emu_cfg);
+    }
+    if let Some((wasm_core, _)) = ejs_core_for_console_and_file(&console, "", has_bios) {
+        return build_wasm_options(&console, wasm_core, &emu_cfg);
     }
     BTreeMap::new()
 }
@@ -283,9 +284,9 @@ async fn get_home_shelves(state: State<'_, AppState>) -> Result<Vec<HomeShelf>, 
     let cfg = state.cfg();
     let db = state.db.clone();
 
-    // Un único lock SQLite en hilo bloqueante para las 12 consultas iniciales
+    // Un único lector WAL en hilo bloqueante para las 12 consultas iniciales (0 contención con escrituras)
     let (downloading, recents, mut cached_by_console) = run_blocking(move || {
-        db.with_conn(|c| {
+        db.with_read_conn(|c| {
             let dl = get_downloading_roms(c, 20).unwrap_or_default();
             let rec = get_recent_roms(c, 20).unwrap_or_default();
             let mut by_c = Vec::with_capacity(all_consoles().len());
@@ -342,10 +343,13 @@ async fn get_home_shelves(state: State<'_, AppState>) -> Result<Vec<HomeShelf>, 
         let fetched = futures_util::future::join_all(futs).await;
         for (idx, res) in fetched {
             if let Ok(remotes) = res {
-                let inserted = state
-                    .db
-                    .with_conn_mut(|c| upsert_remote_roms_batch(c, &remotes))
-                    .unwrap_or_default();
+                let db_w = state.db.clone();
+                let inserted = run_blocking(move || {
+                    db_w.with_conn_mut(|c| upsert_remote_roms_batch(c, &remotes))
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_default();
                 if let Some(slot) = cached_by_console.iter_mut().find(|(i, _, _)| *i == idx) {
                     slot.2 = inserted;
                 }
@@ -375,10 +379,14 @@ async fn browse_console_roms(
 ) -> Result<Vec<RomEntry>, String> {
     let lim = limit.unwrap_or(24);
     let cfg = state.cfg();
-    let local_cached = state
-        .db
-        .with_conn(|c| get_roms_by_console(c, &console, lim))
-        .unwrap_or_default();
+    let db_r = state.db.clone();
+    let c_r = console.clone();
+    let local_cached = run_blocking(move || {
+        db_r.with_read_conn(|c| get_roms_by_console(c, &c_r, lim))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_default();
 
     if local_cached.len() >= lim.min(12) {
         return Ok(local_cached);
@@ -392,16 +400,22 @@ async fn browse_console_roms(
             state.archive_cache.clone(),
         );
         if let Ok(remotes) = ia.browse_console(&console, lim).await {
-            let _ = state
-                .db
-                .with_conn_mut(|c| upsert_remote_roms_batch(c, &remotes));
+            let db_w = state.db.clone();
+            let _ = run_blocking(move || {
+                db_w.with_conn_mut(|c| upsert_remote_roms_batch_count(c, &remotes))
+                    .map_err(|e| e.to_string())
+            })
+            .await;
         }
     }
 
-    state
-        .db
-        .with_conn(|c| get_roms_by_console(c, &console, lim))
-        .map_err(|e| e.to_string())
+    let db_r2 = state.db.clone();
+    run_blocking(move || {
+        db_r2
+            .with_read_conn(|c| get_roms_by_console(c, &console, lim))
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// Búsqueda local instantánea paginada en SQLite + cachés RAM precargadas (sin tope de 60).
@@ -417,9 +431,10 @@ async fn search_local_roms_paged(
 
     run_blocking(move || {
         let mut results = db
-            .with_conn(|c| query_roms_all(c, &query))
+            .with_read_conn(|c| query_roms_all(c, &query))
             .map_err(|e| e.to_string())?;
 
+        let mut added_any = false;
         if !query.only_local && !query.only_favorites {
             let source_filter = query.source.as_deref().unwrap_or("all");
             let mut ram_hits = Vec::new();
@@ -433,20 +448,29 @@ async fn search_local_roms_paged(
             }
             if !ram_hits.is_empty() {
                 if let Ok(entries) = db.with_conn_mut(|c| upsert_remote_roms_batch(c, &ram_hits)) {
+                    let existing_ids: std::collections::HashSet<String> =
+                        results.iter().map(|x| x.id.clone()).collect();
                     for entry in entries {
-                        if !results.iter().any(|x| x.id == entry.id) {
+                        if !existing_ids.contains(&entry.id) {
                             results.push(entry);
+                            added_any = true;
                         }
                     }
                 }
             }
         }
 
-        let mut dedup = deduplicate_rom_entries(results);
-        sort_rom_entries(&mut dedup, &query);
+        // query_roms_all ya devuelve deduplicado y ordenado; evitar repetir el trabajo si no hubo nuevos hits
+        let final_list = if added_any {
+            let mut dedup = deduplicate_rom_entries(results);
+            sort_rom_entries(&mut dedup, &query);
+            dedup
+        } else {
+            results
+        };
         let page = query.page.unwrap_or(1);
         let page_size = query.page_size.or(query.limit).unwrap_or(60);
-        Ok(paginate_rom_entries(dedup, page, page_size))
+        Ok(paginate_rom_entries(final_list, page, page_size))
     })
     .await
 }
@@ -462,10 +486,13 @@ async fn search_roms_paged(
     let page_size = query.page_size.or(query.limit).unwrap_or(60);
 
     if query.only_local || query.only_favorites {
-        let all = state
-            .db
-            .with_conn(|c| query_roms_all(c, &query))
-            .map_err(|e| e.to_string())?;
+        let db = state.db.clone();
+        let q_clone = query.clone();
+        let all = run_blocking(move || {
+            db.with_read_conn(|c| query_roms_all(c, &q_clone))
+                .map_err(|e| e.to_string())
+        })
+        .await?;
         return Ok(paginate_rom_entries(all, page, page_size));
     }
 
@@ -480,10 +507,14 @@ async fn search_roms_paged(
         }
     }
 
-    let mut results = state
-        .db
-        .with_conn(|c| query_roms_all(c, &query))
-        .unwrap_or_default();
+    let db_r = state.db.clone();
+    let q_local = query.clone();
+    let mut results = run_blocking(move || {
+        db_r.with_read_conn(|c| query_roms_all(c, &q_local))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_default();
 
     let source_filter = query.source.as_deref().unwrap_or("all");
 
@@ -613,21 +644,33 @@ async fn search_roms_paged(
         }
     }
 
+    let mut added_any = false;
     if !all_remotes.is_empty() {
-        if let Ok(entries) = state
-            .db
-            .with_conn_mut(|c| upsert_remote_roms_batch(c, &all_remotes))
+        let db_w = state.db.clone();
+        if let Ok(entries) = run_blocking(move || {
+            db_w.with_conn_mut(|c| upsert_remote_roms_batch(c, &all_remotes))
+                .map_err(|e| e.to_string())
+        })
+        .await
         {
+            let existing_ids: std::collections::HashSet<String> =
+                results.iter().map(|x| x.id.clone()).collect();
             for entry in entries {
-                if !results.iter().any(|x| x.id == entry.id) {
+                if !existing_ids.contains(&entry.id) {
                     results.push(entry);
+                    added_any = true;
                 }
             }
         }
     }
 
-    let mut dedup = deduplicate_rom_entries(results);
-    sort_rom_entries(&mut dedup, &query);
+    let dedup = if added_any {
+        let mut d = deduplicate_rom_entries(results);
+        sort_rom_entries(&mut d, &query);
+        d
+    } else {
+        results
+    };
 
     if !query.text.trim().is_empty() && !dedup.is_empty() {
         if let Ok(mut guard) = state.search_cache.write() {
@@ -650,7 +693,9 @@ async fn search_local_roms(state: State<'_, AppState>, query: SearchQuery) -> Re
     let archive_cache = state.archive_cache.clone();
 
     run_blocking(move || {
-        let mut results = db.with_conn(|c| query_roms(c, &query)).map_err(|e| e.to_string())?;
+        let mut results = db
+            .with_read_conn(|c| query_roms(c, &query))
+            .map_err(|e| e.to_string())?;
 
         if !query.only_local && !query.only_favorites {
             let source_filter = query.source.as_deref().unwrap_or("all");
@@ -700,10 +745,13 @@ async fn search_roms(
     let cfg = state.cfg();
 
     if query.only_local || query.only_favorites {
-        return state
-            .db
-            .with_conn(|c| query_roms(c, &query))
-            .map_err(|e| e.to_string());
+        let db = state.db.clone();
+        let q_clone = query.clone();
+        return run_blocking(move || {
+            db.with_read_conn(|c| query_roms(c, &q_clone))
+                .map_err(|e| e.to_string())
+        })
+        .await;
     }
 
     let cache_key = build_search_cache_key(&query);
@@ -717,10 +765,14 @@ async fn search_roms(
         }
     }
 
-    let mut results = state
-        .db
-        .with_conn(|c| query_roms(c, &query))
-        .unwrap_or_default();
+    let db_r = state.db.clone();
+    let q_local = query.clone();
+    let mut results = run_blocking(move || {
+        db_r.with_read_conn(|c| query_roms(c, &q_local))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_default();
 
     let source_filter = query.source.as_deref().unwrap_or("all");
 
@@ -884,12 +936,12 @@ async fn search_roms(
 async fn get_rom_detail(state: State<'_, AppState>, rom_id: String) -> Result<RomEntry, String> {
     let db = state.db.clone();
     run_blocking(move || {
-        let rom = db
-            .with_conn(|c| get_rom_by_id(c, &rom_id))
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("ROM no encontrada: {rom_id}"))?;
-        db.with_conn(|c| enrich_rom_with_group(c, rom))
-            .map_err(|e| e.to_string())
+        db.with_read_conn(|c| {
+            let rom = get_rom_by_id(c, &rom_id)?
+                .ok_or_else(|| anyhow::anyhow!("ROM no encontrada: {rom_id}"))?;
+            enrich_rom_with_group(c, rom)
+        })
+        .map_err(|e| e.to_string())
     })
     .await
 }
@@ -905,7 +957,7 @@ async fn get_game_variants(
             .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
             .join("Games/BIOS");
         let has_ps1_bios = find_bios_for_console(&bios_dir, "ps1").is_some();
-        db.with_conn(|c| db_get_game_variants(c, &rom_id, has_ps1_bios))
+        db.with_read_conn(|c| db_get_game_variants(c, &rom_id, has_ps1_bios))
             .map_err(|e| e.to_string())
     })
     .await
@@ -922,7 +974,7 @@ async fn get_rom_discs(
             .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
             .join("Games/BIOS");
         let has_ps1_bios = find_bios_for_console(&bios_dir, "ps1").is_some();
-        db.with_conn(|c| get_discs_for_rom(c, &rom_id, has_ps1_bios))
+        db.with_read_conn(|c| get_discs_for_rom(c, &rom_id, has_ps1_bios))
             .map_err(|e| e.to_string())
     })
     .await
@@ -1562,7 +1614,7 @@ async fn get_player_info(state: State<'_, AppState>, rom_id: String) -> Result<P
     let emulation = state.cfg().emulation;
     run_blocking(move || {
         let rom = db
-            .with_conn(|c| get_rom_by_id(c, &rom_id))
+            .with_read_conn(|c| get_rom_by_id(c, &rom_id))
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "ROM no encontrada".to_string())?;
         let is_downloaded = rom
@@ -1595,14 +1647,17 @@ async fn get_player_info(state: State<'_, AppState>, rom_id: String) -> Result<P
 async fn get_my_list(state: State<'_, AppState>) -> Result<MyListData, String> {
     let db = state.db.clone();
     run_blocking(move || {
-        let continue_playing = db.with_conn(|c| get_recent_roms(c, 30)).map_err(|e| e.to_string())?;
-        let favorites = db.with_conn(|c| get_favorite_roms(c, 60)).map_err(|e| e.to_string())?;
-        let downloaded = db.with_conn(|c| get_downloaded_roms(c, 60)).map_err(|e| e.to_string())?;
-        Ok(MyListData {
-            continue_playing,
-            favorites,
-            downloaded,
+        db.with_read_conn(|c| {
+            let continue_playing = get_recent_roms(c, 30)?;
+            let favorites = get_favorite_roms(c, 60)?;
+            let downloaded = get_downloaded_roms(c, 60)?;
+            Ok(MyListData {
+                continue_playing,
+                favorites,
+                downloaded,
+            })
         })
+        .map_err(|e| e.to_string())
     })
     .await
 }
@@ -1819,14 +1874,30 @@ pub fn run() {
 
                 let mut indexed = 0usize;
 
-                // Mantenimiento ligero en arranque (normalizar game_keys, rutas locales borradas, cachés expiradas > 30d)
-                let _ = bg_db.with_conn_mut(|c| {
-                    let _ = recompute_all_game_keys(c);
-                    let _ = prune_missing_local_files(c);
-                    let _ = purge_expired_caches(c, 60 * 60 * 24 * 30);
-                    let _ = optimize_database(c);
-                    Ok(())
-                });
+                // Mantenimiento ligero en hilo bloqueante (sin bloquear Tokio ni repetir recompute_all_game_keys)
+                let db_maint = bg_db.clone();
+                let (before_rows, last_repair_ts) = tokio::task::spawn_blocking(move || {
+                    let _ = db_maint.with_conn(|c| {
+                        let _ = prune_missing_local_files(c);
+                        let _ = purge_expired_caches(c, 60 * 60 * 24 * 30);
+                        Ok(())
+                    });
+                    db_maint
+                        .with_read_conn(|c| {
+                            let cnt: i64 = c
+                                .query_row("SELECT COUNT(*) FROM roms", [], |r| r.get(0))
+                                .unwrap_or(0);
+                            let last_rep: i64 = get_setting_kv(c, "last_auto_boxart_repair_ts")
+                                .ok()
+                                .flatten()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0);
+                            Ok((cnt, last_rep))
+                        })
+                        .unwrap_or((0, 0))
+                })
+                .await
+                .unwrap_or((0, 0));
 
                 // Zero-setup en equipo limpio: asegurar BIOS open-source legales en segundo plano (no bloquea arranque)
                 if let Some(home) = dirs::home_dir() {
@@ -1863,7 +1934,7 @@ pub fn run() {
                 });
                 futures_util::future::join_all(cover_futs).await;
 
-                // Paso 2: Precargar feeds JSON y colecciones Archive.org con índices de portadas ya activos
+                // Paso 2: Precargar feeds JSON y colecciones Archive.org en paralelo con índices ya activos
                 emit_status(&PreloadStatus {
                     running: true,
                     done: false,
@@ -1873,28 +1944,36 @@ pub fn run() {
                     message: "Precargando feeds JSON y colecciones Archive.org…".to_string(),
                 });
                 let jf = JsonFeedSource::with_client(bg_client.clone(), bg_db.clone(), &bg_cfg);
-                let jf_seed = jf.warmup_all_feeds(35).await;
-                if !jf_seed.is_empty() {
-                    if let Ok(inserted) = bg_db.with_conn_mut(|c| upsert_remote_roms_batch(c, &jf_seed)) {
-                        indexed += inserted.len();
-                    }
-                }
-                if bg_cfg.sources.enable_archive_org {
-                    let ia = ArchiveOrgSource::with_shared(
-                        bg_client.clone(),
-                        bg_db.clone(),
-                        &bg_cfg,
-                        bg_archive_cache,
-                    );
-                    let ia_seed = ia.warmup_all_consoles(35).await;
-                    if !ia_seed.is_empty() {
-                        if let Ok(inserted) = bg_db.with_conn_mut(|c| upsert_remote_roms_batch(c, &ia_seed)) {
-                            indexed += inserted.len();
+                let ia = ArchiveOrgSource::with_shared(
+                    bg_client.clone(),
+                    bg_db.clone(),
+                    &bg_cfg,
+                    bg_archive_cache,
+                );
+                let (jf_seed, ia_seed) = tokio::join!(
+                    jf.warmup_all_feeds(35),
+                    async {
+                        if bg_cfg.sources.enable_archive_org {
+                            ia.warmup_all_consoles(35).await
+                        } else {
+                            Vec::new()
                         }
+                    }
+                );
+                let mut combined_seed = jf_seed;
+                combined_seed.extend(ia_seed);
+                if !combined_seed.is_empty() {
+                    let db_seed = bg_db.clone();
+                    if let Ok(Ok(n)) = tokio::task::spawn_blocking(move || {
+                        db_seed.with_conn_mut(|c| upsert_remote_roms_batch_count(c, &combined_seed))
+                    })
+                    .await
+                    {
+                        indexed += n;
                     }
                 }
 
-                // Paso 3: Auditar y reparar automáticamente portadas 404/hotlink y poblar descripciones OpenVGDB
+                // Paso 3: Auditar portadas y OpenVGDB solo si entraron ROMs nuevas o pasaron >24h
                 emit_status(&PreloadStatus {
                     running: true,
                     done: false,
@@ -1903,13 +1982,67 @@ pub fn run() {
                     indexed_roms: indexed,
                     message: "Cargando descripciones y portadas…".to_string(),
                 });
-                let _ = run_repair_all_boxarts(&bg_client, &bg_db).await;
+
+                let db_chk = bg_db.clone();
+                let after_rows: i64 = tokio::task::spawn_blocking(move || {
+                    db_chk
+                        .with_read_conn(|c| {
+                            Ok(c.query_row("SELECT COUNT(*) FROM roms", [], |r| r.get(0))
+                                .unwrap_or(0))
+                        })
+                        .unwrap_or(0)
+                })
+                .await
+                .unwrap_or(0);
+
+                let now_ts = chrono::Utc::now().timestamp();
+                let catalog_grew = after_rows > before_rows || before_rows == 0;
+                if catalog_grew || now_ts - last_repair_ts > 60 * 60 * 24 {
+                    let _ = run_repair_all_boxarts(&bg_client, &bg_db).await;
+                    let db_ts = bg_db.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = db_ts.with_conn(|c| {
+                            set_setting_kv(c, "last_auto_boxart_repair_ts", &now_ts.to_string())
+                        });
+                    })
+                    .await;
+                }
+
                 if bg_cfg.metadata.use_openvgdb {
                     let ov_file = crate::metadata::openvgdb::openvgdb_path(&bg_cfg);
-                    if !ov_file.exists() {
-                        let _ = run_sync_openvgdb(&bg_client, &bg_cfg).await;
+                    let just_downloaded = if !ov_file.exists() {
+                        run_sync_openvgdb(&bg_client, &bg_cfg).await.is_ok()
+                    } else {
+                        false
+                    };
+                    let db_ov = bg_db.clone();
+                    let last_ov_rows: i64 = tokio::task::spawn_blocking(move || {
+                        db_ov
+                            .with_read_conn(|c| {
+                                Ok(get_setting_kv(c, "openvgdb_backfill_rows")
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(-1))
+                            })
+                            .unwrap_or(-1)
+                    })
+                    .await
+                    .unwrap_or(-1);
+
+                    if just_downloaded || after_rows != last_ov_rows {
+                        let db_bf = bg_db.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = crate::metadata::openvgdb::backfill_metadata_from_openvgdb(
+                                &db_bf,
+                                &ov_file,
+                            );
+                            let _ = db_bf.with_conn(|c| {
+                                set_setting_kv(c, "openvgdb_backfill_rows", &after_rows.to_string())
+                            });
+                        })
+                        .await;
                     }
-                    let _ = crate::metadata::openvgdb::backfill_metadata_from_openvgdb(&bg_db, &ov_file);
                 }
 
                 emit_status(&PreloadStatus {

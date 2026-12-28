@@ -432,6 +432,9 @@ const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
 const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 const GL_PACK_ALIGNMENT: u32 = 0x0D05;
 const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+const GL_PIXEL_PACK_BUFFER: u32 = 0x88EB;
+const GL_STREAM_READ: u32 = 0x88E1;
+const GL_MAP_READ_BIT: u32 = 0x0001;
 
 // ============================================================================
 // Wrappers dinámicos de SDL2 y OpenGL
@@ -550,6 +553,13 @@ struct GlApi {
     pixel_store_i: unsafe extern "C" fn(u32, c_int),
     read_pixels: unsafe extern "C" fn(c_int, c_int, c_int, c_int, u32, u32, *mut c_void),
     finish: unsafe extern "C" fn(),
+    // Opcionales para PBO asíncrono (evitan stall GPU en glReadPixels cada frame)
+    gen_buffers: Option<unsafe extern "C" fn(c_int, *mut u32)>,
+    delete_buffers: Option<unsafe extern "C" fn(c_int, *const u32)>,
+    bind_buffer: Option<unsafe extern "C" fn(u32, u32)>,
+    buffer_data: Option<unsafe extern "C" fn(u32, isize, *const c_void, u32)>,
+    map_buffer_range: Option<unsafe extern "C" fn(u32, isize, isize, u32) -> *mut c_void>,
+    unmap_buffer: Option<unsafe extern "C" fn(u32) -> u8>,
 }
 
 impl GlApi {
@@ -564,6 +574,10 @@ impl GlApi {
             } else {
                 Ok(p)
             }
+        };
+        let load_opt = |name: &[u8]| -> Option<*const c_void> {
+            let p = (sdl.gl_get_proc_address)(name.as_ptr() as *const c_char);
+            if p.is_null() { None } else { Some(p) }
         };
 
         Ok(Self {
@@ -591,7 +605,68 @@ impl GlApi {
             pixel_store_i: std::mem::transmute(load_fn(b"glPixelStorei\0")?),
             read_pixels: std::mem::transmute(load_fn(b"glReadPixels\0")?),
             finish: std::mem::transmute(load_fn(b"glFinish\0")?),
+            gen_buffers: load_opt(b"glGenBuffers\0").map(|p| std::mem::transmute(p)),
+            delete_buffers: load_opt(b"glDeleteBuffers\0").map(|p| std::mem::transmute(p)),
+            bind_buffer: load_opt(b"glBindBuffer\0").map(|p| std::mem::transmute(p)),
+            buffer_data: load_opt(b"glBufferData\0").map(|p| std::mem::transmute(p)),
+            map_buffer_range: load_opt(b"glMapBufferRange\0").map(|p| std::mem::transmute(p)),
+            unmap_buffer: load_opt(b"glUnmapBuffer\0").map(|p| std::mem::transmute(p)),
         })
+    }
+
+    fn supports_pbo(&self) -> bool {
+        self.gen_buffers.is_some()
+            && self.delete_buffers.is_some()
+            && self.bind_buffer.is_some()
+            && self.buffer_data.is_some()
+            && self.map_buffer_range.is_some()
+            && self.unmap_buffer.is_some()
+    }
+}
+
+/// Doble buffer PBO (GL_PIXEL_PACK_BUFFER) para lectura DMA asíncrona sin frenar la GPU.
+#[derive(Default)]
+struct PboReadback {
+    pbos: [u32; 2],
+    byte_len: usize,
+    meta: [(u32, u32, u32, u32); 2],
+    ready: [bool; 2],
+    write_idx: usize,
+}
+
+impl PboReadback {
+    unsafe fn ensure_allocated(&mut self, gl: &GlApi, byte_len: usize) -> bool {
+        if !gl.supports_pbo() || byte_len == 0 {
+            return false;
+        }
+        let gen = gl.gen_buffers.unwrap();
+        let bind = gl.bind_buffer.unwrap();
+        let data = gl.buffer_data.unwrap();
+        if self.pbos[0] == 0 {
+            gen(2, self.pbos.as_mut_ptr());
+        }
+        if self.byte_len != byte_len {
+            for &id in &self.pbos {
+                bind(GL_PIXEL_PACK_BUFFER, id);
+                data(GL_PIXEL_PACK_BUFFER, byte_len as isize, ptr::null(), GL_STREAM_READ);
+            }
+            bind(GL_PIXEL_PACK_BUFFER, 0);
+            self.byte_len = byte_len;
+            self.ready = [false; 2];
+            self.write_idx = 0;
+        }
+        self.pbos[0] != 0 && self.pbos[1] != 0
+    }
+
+    unsafe fn destroy(&mut self, gl: &GlApi) {
+        if self.pbos[0] != 0 {
+            if let Some(del) = gl.delete_buffers {
+                del(2, self.pbos.as_ptr());
+            }
+            self.pbos = [0, 0];
+            self.byte_len = 0;
+            self.ready = [false; 2];
+        }
     }
 }
 
@@ -759,6 +834,7 @@ struct RemoteInputState {
 }
 
 /// Frame RGBA enviado desde el motor Libretro GL oculto hacia el `<canvas>` de ROMVault.
+/// Almacena en `wire` el paquete contiguo `[16-byte header | RGBA]` para enviarlo en 1 sola escritura TCP.
 #[derive(Debug, Clone, Default)]
 pub struct NativeFramePacket {
     pub seq: u64,
@@ -767,7 +843,18 @@ pub struct NativeFramePacket {
     pub aspect_x1000: u32,
     /// bit 0 = flip_y (origen OpenGL bottom-left)
     pub flags: u32,
-    pub rgba: Vec<u8>,
+    /// `[width:4, height:4, aspect:4, flags:4, rgba:width*height*4]`
+    pub wire: Vec<u8>,
+}
+
+impl NativeFramePacket {
+    pub fn rgba(&self) -> &[u8] {
+        if self.wire.len() > 16 {
+            &self.wire[16..]
+        } else {
+            &[]
+        }
+    }
 }
 
 /// Hub compartido entre el proceso hijo `--internal-player` y el `PlayerServer` HTTP (`/native/stream`).
@@ -790,14 +877,27 @@ impl NativeFrameHub {
     }
 
     /// Abre un socket local temporal en `127.0.0.1:0` para recibir frames RGBA del proceso hijo.
+    /// Incluye timeout de aceptación (15 s) para no filtrar hilos huérfanos si el hijo falla al arrancar.
     pub fn start_ingest_listener(self: &Arc<Self>) -> Result<u16> {
         let listener = StdTcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
+        let _ = listener.set_nonblocking(true);
         let hub = Arc::clone(self);
         std::thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
             };
+            let _ = stream.set_nonblocking(false);
             let _ = stream.set_nodelay(true);
             let mut hdr = [0u8; 16];
             let mut seq = 0u64;
@@ -809,14 +909,19 @@ impl NativeFrameHub {
                 let height = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
                 let aspect_x1000 = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
                 let flags = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+                let bpp: usize = if (flags & 2) != 0 { 2 } else { 4 };
                 let byte_len = (width as usize)
                     .saturating_mul(height as usize)
-                    .saturating_mul(4);
+                    .saturating_mul(bpp);
                 if byte_len == 0 || byte_len > 16 * 1024 * 1024 {
                     break;
                 }
-                let mut rgba = vec![0u8; byte_len];
-                if stream.read_exact(&mut rgba).is_err() {
+                let total_len = 16 + byte_len;
+                let mut wire = Vec::with_capacity(total_len);
+                wire.extend_from_slice(&hdr);
+                // Redimensionar para lectura directa sobre el buffer contiguo
+                wire.resize(total_len, 0);
+                if stream.read_exact(&mut wire[16..]).is_err() {
                     break;
                 }
                 seq += 1;
@@ -826,7 +931,7 @@ impl NativeFrameHub {
                     height,
                     aspect_x1000,
                     flags,
-                    rgba,
+                    wire,
                 }));
             }
         });
@@ -851,6 +956,9 @@ struct RunnerGlobals {
     hw_enabled: bool,
     embedded: bool,
     frame_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    frame_recycle_rx: Option<mpsc::Receiver<Vec<u8>>>,
+    frame_writer_busy: Arc<AtomicBool>,
+    pbo: PboReadback,
     av_info: RetroSystemAvInfo,
     shutdown_requested: bool,
     sdl: *const SdlApi,
@@ -1186,12 +1294,6 @@ unsafe extern "C" fn cb_video_refresh(
         return;
     }
 
-    let mut win_w: c_int = 1280;
-    let mut win_h: c_int = 720;
-    (sdl.gl_get_drawable_size)(g.window, &mut win_w, &mut win_h);
-    let win_w = win_w.max(1);
-    let win_h = win_h.max(1);
-
     let aspect = if g.force_widescreen {
         16.0 / 9.0
     } else if g.av_info.geometry.aspect_ratio > 0.1 {
@@ -1199,130 +1301,205 @@ unsafe extern "C" fn cb_video_refresh(
     } else {
         (width as f64) / (height as f64).max(1.0)
     };
-    let win_aspect = (win_w as f64) / (win_h as f64);
-    let (dst_w, dst_h) = if win_aspect > aspect {
-        ((win_h as f64 * aspect).round() as c_int, win_h)
-    } else {
-        (win_w, (win_w as f64 / aspect).round() as c_int)
-    };
-    let dx0 = (win_w - dst_w) / 2;
-    let dy0 = (win_h - dst_h) / 2;
-    let dx1 = dx0 + dst_w;
-    let dy1 = dy0 + dst_h;
-    g.input.viewport = (dx0, dy0, dx1, dy1);
 
     // Modo embebido en la misma ventana de ROMVault (0 ventanas externas):
-    // lee el FBO renderizado y envía el frame RGBA al stream interno `/native/stream`
+    // usa doble PBO asíncrono + reciclaje de buffers y omite lectura si el hilo TCP sigue ocupado
     if g.embedded {
-        let (read_fbo, src_w, src_h, flip_y) = if data == RETRO_HW_FRAME_BUFFER_VALID {
-            if let Some(ref mut fb) = g.hw_fb {
-                let sw = width.min(fb.width);
-                let sh = height.min(fb.height);
-                let fbo_id = fb.fbo;
-                (fbo_id, sw, sh, g.hw_render.bottom_left_origin)
-            } else {
-                return;
-            }
-        } else {
-            if g.sw_fb.is_none() {
-                if let Ok(fb) = Framebuffer::create(gl, width.max(640), height.max(480), false) {
-                    g.sw_fb = Some(fb);
-                }
-            }
-            if let Some(ref mut fb) = g.sw_fb {
-                fb.ensure_size(gl, width, height);
-                let (bpp, fmt, ty) = match g.pixel_format {
-                    RETRO_PIXEL_FORMAT_XRGB8888 => (4usize, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV),
-                    RETRO_PIXEL_FORMAT_RGB565 => (2usize, GL_RGB, GL_UNSIGNED_SHORT_5_6_5),
-                    _ => (2usize, GL_BGRA, GL_UNSIGNED_SHORT_1_5_5_5_REV),
-                };
-                let row_pixels = if pitch >= (width as usize) * bpp {
-                    (pitch / bpp) as c_int
+        let should_capture = g.frame_tx.is_some() && !g.frame_writer_busy.load(Ordering::Acquire);
+        let need_sw_upload_for_smoke = g.frame_tx.is_none() && data != RETRO_HW_FRAME_BUFFER_VALID;
+        if should_capture || need_sw_upload_for_smoke {
+            let (read_fbo, src_w, src_h, flip_y) = if data == RETRO_HW_FRAME_BUFFER_VALID {
+                if let Some(ref fb) = g.hw_fb {
+                    let sw = width.min(fb.width);
+                    let sh = height.min(fb.height);
+                    (fb.fbo, sw, sh, g.hw_render.bottom_left_origin)
                 } else {
-                    width as c_int
-                };
-                (gl.bind_texture)(GL_TEXTURE_2D, fb.tex);
-                (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, if bpp == 4 { 4 } else { 2 });
-                (gl.pixel_store_i)(GL_UNPACK_ROW_LENGTH, row_pixels);
-                (gl.tex_sub_image_2d)(
-                    GL_TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    width as c_int,
-                    height as c_int,
-                    fmt,
-                    ty,
-                    data,
-                );
-                (gl.pixel_store_i)(GL_UNPACK_ROW_LENGTH, 0);
-                (fb.fbo, width, height, false)
+                    return;
+                }
             } else {
-                return;
-            }
-        };
-
-        if let Some(ref tx) = g.frame_tx {
-            // Acotar captura a 1280x960 max para mantener 60 FPS fluidos en perfiles 2x/3x
-            let max_w: u32 = 1280;
-            let max_h: u32 = 960;
-            let (out_w, out_h, final_fbo) = if src_w > max_w || src_h > max_h {
-                let scale = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
-                let ow = ((src_w as f64 * scale).round() as u32).max(64);
-                let oh = ((src_h as f64 * scale).round() as u32).max(64);
-                if g.stream_fb.is_none() {
-                    if let Ok(sfb) = Framebuffer::create(gl, max_w, max_h, false) {
-                        g.stream_fb = Some(sfb);
+                if g.sw_fb.is_none() {
+                    if let Ok(fb) = Framebuffer::create(gl, width.max(640), height.max(480), false) {
+                        g.sw_fb = Some(fb);
                     }
                 }
-                if let Some(ref mut sfb) = g.stream_fb {
-                    sfb.ensure_size(gl, ow, oh);
-                    (gl.disable)(GL_SCISSOR_TEST);
-                    (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, read_fbo);
-                    (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, sfb.fbo);
-                    (gl.blit_framebuffer)(
+                if let Some(ref mut fb) = g.sw_fb {
+                    fb.ensure_size(gl, width, height);
+                    let (bpp, fmt, ty) = match g.pixel_format {
+                        RETRO_PIXEL_FORMAT_XRGB8888 => (4usize, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV),
+                        RETRO_PIXEL_FORMAT_RGB565 => (2usize, GL_RGB, GL_UNSIGNED_SHORT_5_6_5),
+                        _ => (2usize, GL_BGRA, GL_UNSIGNED_SHORT_1_5_5_5_REV),
+                    };
+                    let row_pixels = if pitch >= (width as usize) * bpp {
+                        (pitch / bpp) as c_int
+                    } else {
+                        width as c_int
+                    };
+                    (gl.bind_texture)(GL_TEXTURE_2D, fb.tex);
+                    (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, if bpp == 4 { 4 } else { 2 });
+                    (gl.pixel_store_i)(GL_UNPACK_ROW_LENGTH, row_pixels);
+                    (gl.tex_sub_image_2d)(
+                        GL_TEXTURE_2D,
                         0,
                         0,
-                        src_w as c_int,
-                        src_h as c_int,
                         0,
-                        0,
-                        ow as c_int,
-                        oh as c_int,
-                        GL_COLOR_BUFFER_BIT,
-                        GL_LINEAR,
+                        width as c_int,
+                        height as c_int,
+                        fmt,
+                        ty,
+                        data,
                     );
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                    (ow, oh, sfb.fbo)
+                    (gl.pixel_store_i)(GL_UNPACK_ROW_LENGTH, 0);
+                    (fb.fbo, width, height, false)
                 } else {
-                    (src_w, src_h, read_fbo)
+                    return;
                 }
-            } else {
-                (src_w, src_h, read_fbo)
             };
 
-            let byte_len = (out_w as usize) * (out_h as usize) * 4;
-            let mut pkt = vec![0u8; 16 + byte_len];
-            let aspect_x1000 = (aspect * 1000.0).round().clamp(500.0, 4000.0) as u32;
-            let flags: u32 = if flip_y { 1 } else { 0 };
-            pkt[0..4].copy_from_slice(&out_w.to_le_bytes());
-            pkt[4..8].copy_from_slice(&out_h.to_le_bytes());
-            pkt[8..12].copy_from_slice(&aspect_x1000.to_le_bytes());
-            pkt[12..16].copy_from_slice(&flags.to_le_bytes());
+            if let Some(ref tx) = g.frame_tx {
+                // Acotar captura a 1280x960 max para mantener 60 FPS fluidos en perfiles 2x/3x
+                let max_w: u32 = 1280;
+                let max_h: u32 = 960;
+                let (out_w, out_h, final_fbo) = if src_w > max_w || src_h > max_h {
+                    let scale = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
+                    let ow = ((src_w as f64 * scale).round() as u32).max(64);
+                    let oh = ((src_h as f64 * scale).round() as u32).max(64);
+                    if g.stream_fb.is_none() {
+                        if let Ok(sfb) = Framebuffer::create(gl, max_w, max_h, false) {
+                            g.stream_fb = Some(sfb);
+                        }
+                    }
+                    if let Some(ref mut sfb) = g.stream_fb {
+                        sfb.ensure_size(gl, ow, oh);
+                        (gl.disable)(GL_SCISSOR_TEST);
+                        (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, read_fbo);
+                        (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, sfb.fbo);
+                        (gl.blit_framebuffer)(
+                            0,
+                            0,
+                            src_w as c_int,
+                            src_h as c_int,
+                            0,
+                            0,
+                            ow as c_int,
+                            oh as c_int,
+                            GL_COLOR_BUFFER_BIT,
+                            GL_LINEAR,
+                        );
+                        (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                        (ow, oh, sfb.fbo)
+                    } else {
+                        (src_w, src_h, read_fbo)
+                    }
+                } else {
+                    (src_w, src_h, read_fbo)
+                };
 
-            (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, final_fbo);
-            (gl.pixel_store_i)(GL_PACK_ALIGNMENT, 1);
-            (gl.read_pixels)(
-                0,
-                0,
-                out_w as c_int,
-                out_h as c_int,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                pkt[16..].as_mut_ptr() as *mut c_void,
-            );
-            (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-            let _ = tx.try_send(pkt);
+                // Formato adaptativo: RGB565 (16 bpp, bit 1 en flags) para frames HD (>300k px)
+                // reduce a la MITAD el ancho de banda GPU DMA + TCP + JS + WebGL2 en APUs de 15W
+                let pixels = (out_w as usize) * (out_h as usize);
+                let use_rgb565 = pixels > 300_000;
+                let (bpp, gl_fmt, gl_ty, pack_align) = if use_rgb565 {
+                    (2usize, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, 2)
+                } else {
+                    (4usize, GL_RGBA, GL_UNSIGNED_BYTE, 4)
+                };
+                let byte_len = pixels * bpp;
+                let aspect_x1000 = (aspect * 1000.0).round().clamp(500.0, 4000.0) as u32;
+                let flags: u32 = (if flip_y { 1 } else { 0 }) | (if use_rgb565 { 2 } else { 0 });
+
+                // Obtener buffer reciclado (evita malloc/memset de 2-5 MB en cada frame)
+                let acquire_pkt = |len: usize| -> Vec<u8> {
+                    let mut v = g
+                        .frame_recycle_rx
+                        .as_ref()
+                        .and_then(|rx| rx.try_recv().ok())
+                        .unwrap_or_else(|| Vec::with_capacity(len));
+                    if v.len() != len {
+                        v.resize(len, 0);
+                    }
+                    v
+                };
+
+                if g.pbo.ensure_allocated(gl, byte_len) {
+                    let bind_buf = gl.bind_buffer.unwrap();
+                    let map_range = gl.map_buffer_range.unwrap();
+                    let unmap = gl.unmap_buffer.unwrap();
+                    let widx = g.pbo.write_idx;
+                    let ridx = 1 - widx;
+
+                    // 1. Encolar DMA asíncrono GPU -> PBO[widx] (<0.05 ms, sin bloquear pipeline GL)
+                    (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, final_fbo);
+                    (gl.pixel_store_i)(GL_PACK_ALIGNMENT, pack_align);
+                    bind_buf(GL_PIXEL_PACK_BUFFER, g.pbo.pbos[widx]);
+                    (gl.read_pixels)(
+                        0,
+                        0,
+                        out_w as c_int,
+                        out_h as c_int,
+                        gl_fmt,
+                        gl_ty,
+                        ptr::null_mut(),
+                    );
+                    g.pbo.meta[widx] = (out_w, out_h, aspect_x1000, flags);
+                    g.pbo.ready[widx] = true;
+
+                    // 2. Leer PBO[ridx] del frame anterior (ya transferido por DMA)
+                    if g.pbo.ready[ridx] {
+                        bind_buf(GL_PIXEL_PACK_BUFFER, g.pbo.pbos[ridx]);
+                        let mapped = map_range(
+                            GL_PIXEL_PACK_BUFFER,
+                            0,
+                            byte_len as isize,
+                            GL_MAP_READ_BIT,
+                        );
+                        if !mapped.is_null() {
+                            let (mw, mh, masp, mflg) = g.pbo.meta[ridx];
+                            let mut pkt = acquire_pkt(16 + byte_len);
+                            pkt[0..4].copy_from_slice(&mw.to_le_bytes());
+                            pkt[4..8].copy_from_slice(&mh.to_le_bytes());
+                            pkt[8..12].copy_from_slice(&masp.to_le_bytes());
+                            pkt[12..16].copy_from_slice(&mflg.to_le_bytes());
+                            ptr::copy_nonoverlapping(
+                                mapped as *const u8,
+                                pkt[16..].as_mut_ptr(),
+                                byte_len,
+                            );
+                            unmap(GL_PIXEL_PACK_BUFFER);
+                            g.frame_writer_busy.store(true, Ordering::Release);
+                            if tx.try_send(pkt).is_err() {
+                                g.frame_writer_busy.store(false, Ordering::Release);
+                            }
+                        }
+                    }
+                    bind_buf(GL_PIXEL_PACK_BUFFER, 0);
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    g.pbo.write_idx = ridx;
+                } else {
+                    // Fallback síncrono con buffer reciclado si el driver no soporta PBO
+                    let mut pkt = acquire_pkt(16 + byte_len);
+                    pkt[0..4].copy_from_slice(&out_w.to_le_bytes());
+                    pkt[4..8].copy_from_slice(&out_h.to_le_bytes());
+                    pkt[8..12].copy_from_slice(&aspect_x1000.to_le_bytes());
+                    pkt[12..16].copy_from_slice(&flags.to_le_bytes());
+
+                    (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, final_fbo);
+                    (gl.pixel_store_i)(GL_PACK_ALIGNMENT, pack_align);
+                    (gl.read_pixels)(
+                        0,
+                        0,
+                        out_w as c_int,
+                        out_h as c_int,
+                        gl_fmt,
+                        gl_ty,
+                        pkt[16..].as_mut_ptr() as *mut c_void,
+                    );
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    g.frame_writer_busy.store(true, Ordering::Release);
+                    if tx.try_send(pkt).is_err() {
+                        g.frame_writer_busy.store(false, Ordering::Release);
+                    }
+                }
+            }
         }
 
         if data == RETRO_HW_FRAME_BUFFER_VALID {
@@ -1338,6 +1515,24 @@ unsafe extern "C" fn cb_video_refresh(
         g.last_frame_h = height;
         return;
     }
+
+    let mut win_w: c_int = 1280;
+    let mut win_h: c_int = 720;
+    (sdl.gl_get_drawable_size)(g.window, &mut win_w, &mut win_h);
+    let win_w = win_w.max(1);
+    let win_h = win_h.max(1);
+
+    let win_aspect = (win_w as f64) / (win_h as f64);
+    let (dst_w, dst_h) = if win_aspect > aspect {
+        ((win_h as f64 * aspect).round() as c_int, win_h)
+    } else {
+        (win_w, (win_w as f64 / aspect).round() as c_int)
+    };
+    let dx0 = (win_w - dst_w) / 2;
+    let dy0 = (win_h - dst_h) / 2;
+    let dx1 = dx0 + dst_w;
+    let dy1 = dy0 + dst_h;
+    g.input.viewport = (dx0, dy0, dx1, dy1);
 
     (gl.disable)(GL_SCISSOR_TEST);
 
@@ -1442,23 +1637,24 @@ unsafe extern "C" fn cb_audio_sample_batch(data: *const i16, frames: usize) -> u
     }
     let sdl = &*g.sdl;
     let vol = g.audio_volume.load(Ordering::Relaxed).min(100);
+    if vol == 0 {
+        return frames;
+    }
     let samples = frames * 2;
     let bytes = (samples * 2) as u32;
-    // Límite de latencia ~140ms para evitar acumulación de audio en PipeWire/PulseAudio
-    let max_queued = (g.audio_sample_rate.max(22050) * 4 * 140) / 1000;
+    // Límite de latencia ~180ms para evitar acumulación de audio sin cortes bruscos
+    let max_queued = (g.audio_sample_rate.max(22050) * 4 * 180) / 1000;
     let queued = (sdl.get_queued_audio_size)(g.audio_dev);
     if queued > max_queued {
         (sdl.clear_queued_audio)(g.audio_dev);
     }
     if vol >= 100 {
         (sdl.queue_audio)(g.audio_dev, data as *const c_void, bytes);
-    } else if vol == 0 {
-        g.audio_scratch.resize(samples, 0);
-        g.audio_scratch[..samples].fill(0);
-        (sdl.queue_audio)(g.audio_dev, g.audio_scratch.as_ptr() as *const c_void, bytes);
     } else {
         let src = std::slice::from_raw_parts(data, samples);
-        g.audio_scratch.resize(samples, 0);
+        if g.audio_scratch.len() < samples {
+            g.audio_scratch.resize(samples, 0);
+        }
         let gain = vol as i32;
         for (dst, &s) in g.audio_scratch[..samples].iter_mut().zip(src.iter()) {
             *dst = ((s as i32 * gain) / 100) as i16;
@@ -1728,27 +1924,35 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
         });
     }
 
-    // Hilo escritor de frames hacia el proceso padre ROMVault (0 bloqueo en retro_run)
-    let frame_tx = if args.embedded {
+    // Hilo escritor de frames hacia el proceso padre ROMVault con reciclaje de buffers (0 alloc/frame)
+    let frame_writer_busy = Arc::new(AtomicBool::new(false));
+    let (frame_tx, frame_recycle_rx) = if args.embedded {
         if let Some(fport) = args.frame_port {
             let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+            let (rec_tx, rec_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+            let busy_flag = Arc::clone(&frame_writer_busy);
             std::thread::spawn(move || {
                 let Ok(mut stream) = StdTcpStream::connect(("127.0.0.1", fport)) else {
+                    busy_flag.store(false, Ordering::Release);
                     return;
                 };
                 let _ = stream.set_nodelay(true);
                 while let Ok(pkt) = rx.recv() {
-                    if stream.write_all(&pkt).is_err() {
+                    let res = stream.write_all(&pkt);
+                    busy_flag.store(false, Ordering::Release);
+                    let _ = rec_tx.try_send(pkt);
+                    if res.is_err() {
                         break;
                     }
                 }
+                busy_flag.store(false, Ordering::Release);
             });
-            Some(tx)
+            (Some(tx), Some(rec_rx))
         } else {
-            None
+            (None, None)
         }
     } else {
-        None
+        (None, None)
     };
 
     unsafe {
@@ -1826,6 +2030,9 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
             hw_enabled: false,
             embedded: args.embedded,
             frame_tx,
+            frame_recycle_rx,
+            frame_writer_busy,
+            pbo: PboReadback::default(),
             av_info: RetroSystemAvInfo::default(),
             shutdown_requested: false,
             sdl: &sdl as *const SdlApi,
@@ -2132,9 +2339,9 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
 
         let mut prev_combo_save = false;
         let mut prev_combo_load = false;
+        let mut next_deadline = Instant::now() + frame_dur;
 
         'main_loop: loop {
-            let frame_start = Instant::now();
 
             // Procesar eventos SDL2
             while (sdl.poll_event)(&mut ev) != 0 {
@@ -2437,9 +2644,22 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
                 }
             }
 
-            let elapsed = frame_start.elapsed();
-            if elapsed < frame_dur {
-                std::thread::sleep(frame_dur - elapsed);
+            // Frame pacing preciso por deadline acumulado (evita deriva a 52-55 FPS por overshoot de sleep)
+            let now = Instant::now();
+            if now < next_deadline {
+                let rem = next_deadline - now;
+                if rem > Duration::from_micros(1800) {
+                    std::thread::sleep(rem - Duration::from_micros(1500));
+                }
+                while Instant::now() < next_deadline {
+                    std::thread::yield_now();
+                }
+                next_deadline += frame_dur;
+            } else if now.duration_since(next_deadline) > frame_dur * 3 {
+                // Si hubo pausa o lag grande (>3 frames), resincronizar sin acelerar de golpe
+                next_deadline = now + frame_dur;
+            } else {
+                next_deadline += frame_dur;
             }
         }
 
@@ -2463,6 +2683,7 @@ pub fn run_native_player_cli(args: NativeRunArgs) -> Result<()> {
         if let Some(destroy_fn) = globals.hw_render.context_destroy {
             destroy_fn();
         }
+        globals.pbo.destroy(&gl);
         if let Some(ref mut fb) = globals.hw_fb {
             fb.destroy(&gl);
         }
@@ -2850,8 +3071,8 @@ mod tests {
         assert_eq!(received.height, 2);
         assert_eq!(received.aspect_x1000, 1333);
         assert_eq!(received.flags, 1);
-        assert_eq!(received.rgba.len(), 16);
-        assert_eq!(&received.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(received.rgba().len(), 16);
+        assert_eq!(&received.rgba()[0..4], &[255, 0, 0, 255]);
     }
 
     #[test]

@@ -116,11 +116,10 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     )?;
 
     ensure_game_key_column(conn)?;
-    purge_wowroms_junk(conn)?;
     Ok(())
 }
 
-/// Añade la columna `game_key` e índice compuesto de forma idempotente en bases existentes.
+/// Añade la columna `game_key` e índices compuestos de forma idempotente en bases existentes.
 fn ensure_game_key_column(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(roms)")?;
     let cols: Vec<String> = stmt
@@ -134,15 +133,18 @@ fn ensure_game_key_column(conn: &Connection) -> Result<()> {
         )?;
     }
 
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_roms_console_game_key ON roms(console, game_key)",
-        [],
+    conn.execute_batch(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_roms_console_game_key ON roms(console, game_key);
+        CREATE INDEX IF NOT EXISTS idx_roms_fav_console_game_key ON roms(is_favorite, console, game_key);
+        CREATE INDEX IF NOT EXISTS idx_roms_console_shelf ON roms(console, is_favorite DESC, clean_title ASC);
+        "#,
     )?;
     Ok(())
 }
 
 /// Elimina filas basura antiguas scrapeadas de barras laterales de WowROMs (sin archivo local).
-fn purge_wowroms_junk(conn: &Connection) -> Result<()> {
+pub fn purge_wowroms_junk(conn: &Connection) -> Result<()> {
     conn.execute(
         r#"
         DELETE FROM roms

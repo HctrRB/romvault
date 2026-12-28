@@ -343,7 +343,8 @@ pub fn build_wasm_options_json(console: &str, core: &str, cfg: &EmulationConfig)
 }
 
 /// Genera las opciones reales verificadas contra los `.so` nativos de Libretro
-/// (`flycast`, `azahar`, `citra`, `play`, `pcsx2`, `pcsx_rearmed`, `swanstation`).
+/// (`snes9x`, `mupen64plus_next`, `mgba`, `gambatte`, `desmume`, `melonds`,
+/// `flycast`, `azahar`, `citra`, `play`, `pcsx2`, `pcsx_rearmed`, `swanstation`).
 pub fn build_native_options(
     console: &str,
     core_id: &str,
@@ -354,6 +355,7 @@ pub fn build_native_options(
     let ov = cfg.per_console.get(console);
     let scale = effective_scale(preset, ov);
     let audio_high = effective_audio_high(preset, ov);
+    let color_corr = effective_color_correction(preset, ov);
     let aspect = effective_aspect(ov);
     let lang = effective_language(ov);
     let layout = effective_layout(preset, ov);
@@ -364,6 +366,105 @@ pub fn build_native_options(
     };
 
     match core_id {
+        "snes9x" => {
+            set("snes9x_aspect", if aspect == "16:9" { "uncorrected" } else { "4:3" });
+            set("snes9x_overscan", if preset == "original" { "disabled" } else { "auto" });
+            set("snes9x_hires_blend", "merge");
+            set("snes9x_reduce_sprite_flicker", if preset == "original" { "disabled" } else { "enabled" });
+            set("snes9x_audio_interpolation", if audio_high { "gaussian" } else { "simple" });
+            set("snes9x_blargg", "disabled");
+        }
+        "mupen64plus_next" => {
+            // Claves verificadas contra `mupen64plus_next_libretro.so`: dynarec x86_64 real + GLideN64 OpenGL.
+            // Nota: `ThreadedRenderer=True` invoca el callback privado de RetroArch `0x800003` sin comprobar NULL
+            // dentro de `retro_serialize`/`retro_unload_game`, provocando SIGSEGV en hosts Libretro estándar.
+            let res_43 = match scale {
+                1 => "640x480",
+                3 => "1280x960",
+                _ => "960x720",
+            };
+            let res_169 = match scale {
+                1 => "640x360",
+                3 => "1280x720",
+                _ => "960x540",
+            };
+            set("mupen64plus-cpucore", "dynamic_recompiler");
+            set("mupen64plus-rdp-plugin", "gliden64");
+            set("mupen64plus-rsp-plugin", "hle");
+            set("mupen64plus-ThreadedRenderer", "False");
+            set("mupen64plus-aspect", if aspect == "16:9" { "16:9" } else { "4:3" });
+            set("mupen64plus-43screensize", res_43);
+            set("mupen64plus-169screensize", res_169);
+            set("mupen64plus-BilinearMode", if preset == "performance" { "standard" } else { "3point" });
+            set("mupen64plus-EnableHWLighting", if preset == "performance" { "False" } else { "True" });
+            set("mupen64plus-EnableFBEmulation", "True");
+            set("mupen64plus-pak1", "memory");
+        }
+        "mgba" => {
+            set("mgba_color_correction", if color_corr { "GBA" } else { "OFF" });
+            set("mgba_interframe_blending", if preset == "performance" { "OFF" } else { "smart" });
+            set("mgba_idle_optimization", "Remove Known");
+            set("mgba_frameskip", "0");
+            set("mgba_allow_opposing_directions", "no");
+        }
+        "gambatte" => {
+            set("gambatte_audio_resampler", if audio_high { "sinc" } else { "cc" });
+            set("gambatte_gb_bootloader", "enabled");
+            set("gambatte_mix_frames", if preset == "performance" { "disabled" } else { "lcd_ghosting_fast" });
+            if console == "gbc" {
+                set("gambatte_gb_colorization", "GBC");
+                set("gambatte_gbc_color_correction", if color_corr { "GBC only" } else { "disabled" });
+                set("gambatte_gbc_color_correction_mode", "accurate");
+            } else {
+                set("gambatte_gb_colorization", "internal");
+                set("gambatte_gb_internal_palette", "GB - DMG");
+            }
+        }
+        "desmume" => {
+            // Claves verificadas contra `desmume_libretro.so`: JIT x86_64 + 4 hilos + OpenGL hardware
+            let ds_res = match scale {
+                1 => "256x192",
+                3 => "768x576",
+                _ => "512x384",
+            };
+            let ds_layout = match layout {
+                "default" => "top/bottom",
+                "side_by_side" => "left/right",
+                _ => "hybrid/top",
+            };
+            set("desmume_cpu_mode", "jit");
+            set("desmume_jit_block_size", "12");
+            set("desmume_num_cores", "4");
+            set("desmume_opengl_mode", "enabled");
+            set("desmume_internal_resolution", ds_res);
+            set("desmume_screens_layout", ds_layout);
+            set("desmume_firmware_language", if lang == "Auto" { "Spanish" } else { lang });
+            set("desmume_color_depth", if preset == "performance" { "16-bit" } else { "32-bit" });
+            set("desmume_gfx_edgemark", "enabled");
+            set("desmume_gfx_linehack", "enabled");
+            set("desmume_gfx_txthack", "enabled");
+            set("desmume_pointer_mouse", "enabled");
+            set("desmume_pointer_type", "touch");
+            set("desmume_frameskip", "0");
+        }
+        "melonds" => {
+            // Claves verificadas contra `melonds_libretro.so`: JIT + fastmem + OpenGL + threaded
+            let m_layout = match layout {
+                "default" => "Top/Bottom",
+                "side_by_side" => "Left/Right",
+                _ => "Hybrid Top",
+            };
+            set("melonds_jit_enable", "enabled");
+            set("melonds_jit_block_size", "32");
+            set("melonds_jit_branch_optimisations", "enabled");
+            set("melonds_jit_literal_optimisations", "enabled");
+            set("melonds_jit_fast_memory", "enabled");
+            set("melonds_opengl_renderer", "enabled");
+            set("melonds_threaded_renderer", "enabled");
+            set("melonds_boot_directly", "enabled");
+            set("melonds_screen_layout", m_layout);
+            set("melonds_touch_mode", "Touch");
+        }
         "flycast" => {
             let dc_res = match scale {
                 1 => "640x480",
@@ -401,19 +502,21 @@ pub fn build_native_options(
             set("reicast_per_content_vmus", "VMU A1");
         }
         "azahar" => {
-            // Claves y valores exactos verificados contra `azahar_libretro.so` (SET_CORE_OPTIONS_V2)
+            // Claves y valores exactos verificados contra `azahar_libretro.so`
+            // CRÍTICO: activar CPU JIT (Dynarmic) + desactivar fastinterp + accurate_mul solo en ultra
             let azahar_layout = match layout {
                 "default" => "default",
                 "side_by_side" => "side_by_side",
                 _ => "large_screen",
             };
             let res_str = scale.to_string(); // "1", "2", "3"
-            set("citra_use_fastinterp", "enabled");
+            set("citra_use_cpu_jit", "enabled");
+            set("citra_use_fastinterp", "disabled");
             set("citra_language_value", if lang == "Auto" { "Spanish" } else { lang });
             set("citra_audio_emulation", "hle");
             set("citra_use_hw_shader", "enabled");
             set("citra_use_shader_jit", "enabled");
-            set("citra_shaders_accurate_mul", if preset == "performance" { "disabled" } else { "enabled" });
+            set("citra_shaders_accurate_mul", if preset == "ultra" { "enabled" } else { "disabled" });
             set("citra_use_disk_shader_cache", "enabled");
             set("citra_resolution_factor", &res_str);
             set("citra_layout_option", azahar_layout);
@@ -432,10 +535,11 @@ pub fn build_native_options(
                 "side_by_side" => "Side by Side",
                 _ => "Large Screen, Small Screen",
             };
+            set("citra_use_cpu_jit", "enabled");
             set("citra_use_hw_shaders", "enabled");
             set("citra_use_shader_jit", "enabled");
             set("citra_use_hw_shader_cache", "enabled");
-            set("citra_use_acc_geo_shaders", if preset == "performance" { "disabled" } else { "enabled" });
+            set("citra_use_acc_geo_shaders", if preset == "ultra" { "enabled" } else { "disabled" });
             set("citra_resolution_factor", citra_res);
             set("citra_layout_option", citra_layout);
             set("citra_mouse_touchscreen", "enabled");
@@ -444,12 +548,17 @@ pub fn build_native_options(
         }
         "play" => {
             // Claves exactas verificadas en `play_libretro.so`
-            let res_str = scale.to_string(); // "1", "2", "3"
+            // Play! HLE es exigente: 1x por defecto salvo sobrescritura explícita o perfil ultra
+            let play_scale = ov
+                .and_then(|o| o.resolution_scale)
+                .unwrap_or(if preset == "ultra" { 2 } else { 1 })
+                .clamp(1, 3);
+            let res_str = play_scale.to_string();
             set("play_res_multi", &res_str);
             set("play_bilinear_filtering", if preset == "original" { "disabled" } else { "enabled" });
         }
         "pcsx2" => {
-            // Claves y valores exactos verificados contra `pcsx2_libretro.so` (SET_VARIABLES)
+            // Claves y valores exactos verificados contra `pcsx2_libretro.so` (MTVU + Instant VU1 + Fastmem + EE Recompiler)
             let res_str = match scale {
                 1 => "1x (Native)",
                 3 => "4x",
@@ -473,6 +582,10 @@ pub fn build_native_options(
                 _ => "disabled",
             };
             set("pcsx2_renderer", "OpenGL");
+            set("pcsx2_ee_cpu", "Recompiler");
+            set("pcsx2_mtvu", "enabled");
+            set("pcsx2_instant_vu1", "enabled");
+            set("pcsx2_fastmem", "enabled");
             set("pcsx2_upscale_multiplier", res_str);
             set("pcsx2_blending_accuracy", blend);
             set("pcsx2_anisotropic_filtering", aniso);
@@ -486,13 +599,16 @@ pub fn build_native_options(
             set("pcsx2_hle_emulation", "disabled");
         }
         "pcsx_rearmed" => {
-            // Claves y valores exactos verificados contra `pcsx_rearmed_libretro.so`
+            // Claves y valores exactos verificados contra `pcsx_rearmed_libretro.so`:
+            // Lightrec x86_64 JIT + GPU async thread + SPU thread; NEON 2x software solo en ultra (es CPU-bound)
             let has_retail = find_retail_ps1_bios(bios_dir).is_some();
             set("pcsx_rearmed_bios", if has_retail { "auto" } else { "HLE" });
             set("pcsx_rearmed_memcard1", "libretro");
             set("pcsx_rearmed_memcard2", "shared");
             set("pcsx_rearmed_drc", "enabled");
-            set("pcsx_rearmed_neon_enhancement_enable", if scale >= 2 { "enabled" } else { "disabled" });
+            set("pcsx_rearmed_gpu_thread_rendering", "async");
+            set("pcsx_rearmed_spu_thread", "enabled");
+            set("pcsx_rearmed_neon_enhancement_enable", if scale >= 3 { "enabled" } else { "disabled" });
             set("pcsx_rearmed_neon_enhancement_no_main", "disabled");
             set("pcsx_rearmed_rgb32_output", if preset == "original" { "disabled" } else { "enabled" });
             set("pcsx_rearmed_dithering", if preset == "original" { "enabled" } else { "disabled" });
@@ -502,10 +618,13 @@ pub fn build_native_options(
             set("pcsx_rearmed_vibration", "enabled");
         }
         "swanstation" => {
-            // Claves y valores exactos verificados contra `swanstation_libretro.so`
+            // Claves y valores exactos verificados contra `swanstation_libretro.so`:
+            // Recompiler x86_64 + OpenGL hardware + GPU thread
             let has_retail = find_retail_ps1_bios(bios_dir).is_some();
             let res_str = scale.to_string();
+            set("swanstation_CPU_ExecutionMode", "Recompiler");
             set("swanstation_GPU_Renderer", "OpenGL");
+            set("swanstation_GPU_UseThread", "true");
             set("swanstation_GPU_ResolutionScale", &res_str);
             set("swanstation_GPU_PGXPEnable", if preset == "original" { "false" } else { "true" });
             set("swanstation_GPU_PGXPTextureCorrection", if preset == "original" { "false" } else { "true" });
@@ -546,7 +665,27 @@ mod tests {
             assert!(az.contains_key("citra_resolution_factor"));
             assert!(az.contains_key("citra_use_hw_shader"));
             assert!(az.contains_key("citra_enable_mouse_touchscreen"));
+            assert_eq!(az.get("citra_use_cpu_jit").map(String::as_str), Some("enabled"));
+            assert_eq!(az.get("citra_use_fastinterp").map(String::as_str), Some("disabled"));
             assert_eq!(az.get("citra_language_value").map(String::as_str), Some("Spanish"));
+
+            let n64 = build_native_options("n64", "mupen64plus_next", dir.path(), &cfg);
+            assert_eq!(n64.get("mupen64plus-cpucore").map(String::as_str), Some("dynamic_recompiler"));
+            assert_eq!(n64.get("mupen64plus-ThreadedRenderer").map(String::as_str), Some("False"));
+
+            let nds = build_native_options("ds", "desmume", dir.path(), &cfg);
+            assert_eq!(nds.get("desmume_cpu_mode").map(String::as_str), Some("jit"));
+            assert_eq!(nds.get("desmume_opengl_mode").map(String::as_str), Some("enabled"));
+
+            let pcsx2 = build_native_options("ps2", "pcsx2", dir.path(), &cfg);
+            assert_eq!(pcsx2.get("pcsx2_mtvu").map(String::as_str), Some("enabled"));
+            assert_eq!(pcsx2.get("pcsx2_instant_vu1").map(String::as_str), Some("enabled"));
+            assert_eq!(pcsx2.get("pcsx2_fastmem").map(String::as_str), Some("enabled"));
+
+            let rearmed = build_native_options("ps1", "pcsx_rearmed", dir.path(), &cfg);
+            assert_eq!(rearmed.get("pcsx_rearmed_drc").map(String::as_str), Some("enabled"));
+            assert_eq!(rearmed.get("pcsx_rearmed_gpu_thread_rendering").map(String::as_str), Some("async"));
+            assert_eq!(rearmed.get("pcsx_rearmed_spu_thread").map(String::as_str), Some("enabled"));
 
             let ci = build_native_options("3ds", "citra", dir.path(), &cfg);
             assert!(ci.get("citra_resolution_factor").unwrap().contains('x'));

@@ -31,6 +31,7 @@
 	onMount(() => {
 		const onScroll = () => (scrolled = window.scrollY > 24);
 		const onKey = (e: KeyboardEvent) => {
+			if (page.url.pathname.startsWith('/play/')) return;
 			if ((e.ctrlKey && e.key.toLowerCase() === 'k') || (e.key === '/' && (e.target as HTMLElement)?.tagName !== 'INPUT')) {
 				e.preventDefault();
 				searchOpen = true;
@@ -84,7 +85,7 @@
 
 <header
 	class="fixed inset-x-0 top-0 z-40 flex h-16 items-center justify-between gap-4 px-6 transition-colors duration-200 lg:px-10 {scrolled
-		? 'border-b border-white/[0.08] bg-[#060608]/95 backdrop-blur-md'
+		? 'border-b border-white/[0.08] bg-[#060608]/96'
 		: 'bg-gradient-to-b from-[#060608]/92 via-[#060608]/55 to-transparent'}"
 >
 	<!-- Marca sobria estilo streaming -->

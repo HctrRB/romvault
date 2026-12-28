@@ -85,6 +85,28 @@ fn region_priority(region: &str) -> i32 {
     }
 }
 
+/// Lee un valor de `settings_kv`.
+pub fn get_setting_kv(conn: &Connection, key: &str) -> Result<Option<String>> {
+    let val = conn
+        .query_row(
+            "SELECT value FROM settings_kv WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(val)
+}
+
+/// Guarda o actualiza un valor en `settings_kv`.
+pub fn set_setting_kv(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings_kv (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
 /// Rellena `game_key` en todas las filas existentes que aún no lo tienen.
 pub fn backfill_game_keys(conn: &mut Connection) -> Result<usize> {
     let rows: Vec<(String, String)> = {
@@ -389,13 +411,34 @@ pub fn deduplicate_rom_entries(entries: Vec<RomEntry>) -> Vec<RomEntry> {
 
     let mut out = Vec::with_capacity(order.len());
     for group_id in order {
-        let Some(mut members) = groups.remove(&group_id) else {
+        let Some(members) = groups.remove(&group_id) else {
             continue;
         };
         let sources_count = members.len();
         let mut playable_disc_nums: Vec<u8> = Vec::new();
         let mut max_disc_total: usize = 0;
-        for m in &members {
+
+        // Precalcular metadatos de ordenación una sola vez por miembro (O(M) en vez de O(M log M))
+        let is_clean_title_nice = |t: &str| -> bool {
+            let mut letters = 0usize;
+            let mut all_upper = true;
+            for c in t.chars() {
+                if c.is_alphabetic() {
+                    letters += 1;
+                    if !c.is_uppercase() {
+                        all_upper = false;
+                    }
+                }
+            }
+            let is_screaming = letters >= 4 && all_upper;
+            !t.contains('[') && !t.contains('(') && !is_screaming && !t.ends_with(':')
+        };
+
+        let mut scored: Vec<(RomEntry, (bool, bool, bool, bool, bool, bool, bool, bool, i32, i64))> =
+            Vec::with_capacity(members.len());
+        let mut available_regions: Vec<String> = Vec::new();
+
+        for m in members {
             let di = parse_disc_info(&format!("{} {}", m.title, m.file_name));
             if !di.is_non_playable {
                 if let Some(dn) = di.disc_number {
@@ -407,7 +450,34 @@ pub fn deduplicate_rom_entries(entries: Vec<RomEntry>) -> Vec<RomEntry> {
                     max_disc_total = max_disc_total.max(dt as usize);
                 }
             }
+            let reg = canonical_region(m.region.as_deref());
+            let rprio = region_priority(&reg);
+            if !available_regions.iter().any(|r| r.eq_ignore_ascii_case(&reg)) {
+                available_regions.push(reg);
+            }
+            let key = (
+                !di.is_non_playable,
+                m.local_path.as_deref().is_some_and(|s| !s.is_empty()),
+                di.disc_number.is_none() || di.disc_number == Some(1),
+                m.is_favorite,
+                is_clean_title_nice(&m.clean_title),
+                m.boxart_local.as_deref().is_some_and(|s| !s.is_empty()),
+                m.boxart_url
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty() && !s.contains("dl.vimm.net")),
+                m.description.as_deref().is_some_and(|s| !s.is_empty()),
+                rprio,
+                SourceSpeedTracker::score_candidate(
+                    &m.source,
+                    m.download_url.as_deref(),
+                    &m.console,
+                    &m.file_name,
+                    false,
+                ),
+            );
+            scored.push((m, key));
         }
+
         let disc_count = playable_disc_nums.len().max(if playable_disc_nums.len() > 1 {
             max_disc_total
         } else if playable_disc_nums.len() == 1 && max_disc_total > 1 {
@@ -416,80 +486,15 @@ pub fn deduplicate_rom_entries(entries: Vec<RomEntry>) -> Vec<RomEntry> {
             1
         });
 
-        // Ordenar candidatos para elegir el mejor representante visible
-        // (siempre priorizar Disco 1 jugable y descartar Passport / Bonus Disc como principal)
-        members.sort_by(|a, b| {
-            let a_di = parse_disc_info(&format!("{} {}", a.title, a.file_name));
-            let b_di = parse_disc_info(&format!("{} {}", b.title, b.file_name));
-            let a_playable = !a_di.is_non_playable;
-            let b_playable = !b_di.is_non_playable;
-            let a_is_primary_disc = a_di.disc_number.is_none() || a_di.disc_number == Some(1);
-            let b_is_primary_disc = b_di.disc_number.is_none() || b_di.disc_number == Some(1);
-            let a_local = a.local_path.as_deref().is_some_and(|s| !s.is_empty());
-            let b_local = b.local_path.as_deref().is_some_and(|s| !s.is_empty());
-            let a_box_local = a.boxart_local.as_deref().is_some_and(|s| !s.is_empty());
-            let b_box_local = b.boxart_local.as_deref().is_some_and(|s| !s.is_empty());
-            let a_good_url = a
-                .boxart_url
-                .as_deref()
-                .is_some_and(|s| !s.is_empty() && !s.contains("dl.vimm.net"));
-            let b_good_url = b
-                .boxart_url
-                .as_deref()
-                .is_some_and(|s| !s.is_empty() && !s.contains("dl.vimm.net"));
-            let is_clean_title_nice = |t: &str| -> bool {
-                let letters: Vec<char> = t.chars().filter(|c| c.is_alphabetic()).collect();
-                let all_upper = letters.len() >= 4 && letters.iter().all(|c| c.is_uppercase());
-                !t.contains('[') && !t.contains('(') && !all_upper && !t.ends_with(':')
-            };
-            let a_clean_ok = is_clean_title_nice(&a.clean_title);
-            let b_clean_ok = is_clean_title_nice(&b.clean_title);
-            let a_desc = a.description.as_deref().is_some_and(|s| !s.is_empty());
-            let b_desc = b.description.as_deref().is_some_and(|s| !s.is_empty());
-
-            b_playable
-                .cmp(&a_playable)
-                .then_with(|| b_local.cmp(&a_local))
-                .then_with(|| b_is_primary_disc.cmp(&a_is_primary_disc))
-                .then_with(|| b.is_favorite.cmp(&a.is_favorite))
-                .then_with(|| b_clean_ok.cmp(&a_clean_ok))
-                .then_with(|| b_box_local.cmp(&a_box_local))
-                .then_with(|| b_good_url.cmp(&a_good_url))
-                .then_with(|| b_desc.cmp(&a_desc))
-                .then_with(|| {
-                    region_priority(&canonical_region(b.region.as_deref()))
-                        .cmp(&region_priority(&canonical_region(a.region.as_deref())))
-                })
-                .then_with(|| {
-                    let sa = SourceSpeedTracker::score_candidate(
-                        &a.source,
-                        a.download_url.as_deref(),
-                        &a.console,
-                        &a.file_name,
-                        false,
-                    );
-                    let sb = SourceSpeedTracker::score_candidate(
-                        &b.source,
-                        b.download_url.as_deref(),
-                        &b.console,
-                        &b.file_name,
-                        false,
-                    );
-                    sb.cmp(&sa)
-                })
-        });
-
-        let mut available_regions: Vec<String> = Vec::new();
-        for m in &members {
-            let reg = canonical_region(m.region.as_deref());
-            if !available_regions.iter().any(|r| r.eq_ignore_ascii_case(&reg)) {
-                available_regions.push(reg);
-            }
-        }
+        scored.sort_by(|a, b| b.1.cmp(&a.1));
         available_regions.sort_by(|a, b| region_priority(b).cmp(&region_priority(a)).then_with(|| a.cmp(b)));
 
-        let mut best = members.remove(0);
-        for other in members {
+        let mut iter = scored.into_iter().map(|(m, _)| m);
+        let mut best = match iter.next() {
+            Some(b) => b,
+            None => continue,
+        };
+        for other in iter {
             if best.boxart_local.is_none() {
                 best.boxart_local = other.boxart_local;
             }
@@ -806,6 +811,79 @@ pub fn upsert_remote_roms_batch(conn: &mut Connection, remotes: &[RemoteRom]) ->
     Ok(entries)
 }
 
+/// Variante rápida para precarga en segundo plano: inserta/actualiza en 1 transacción sin hacer N SELECTs de vuelta.
+pub fn upsert_remote_roms_batch_count(conn: &mut Connection, remotes: &[RemoteRom]) -> Result<usize> {
+    if remotes.is_empty() {
+        return Ok(0);
+    }
+    let now = Utc::now().to_rfc3339();
+    let tx = conn.transaction()?;
+    {
+        let mut insert_stmt = tx.prepare_cached(
+            r#"
+            INSERT INTO roms (
+                id, title, clean_title, game_key, console, region, language, year, genre,
+                source, source_id, file_name, file_size, download_url,
+                torrent_path, torrent_file_index, crc32, md5, sha1,
+                boxart_url, screenshot_url, status, created_at, updated_at
+            ) VALUES (
+                ?1, ?2, ?3, ?22, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, 'remote', ?21, ?21
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                game_key = excluded.game_key,
+                file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE roms.file_size END,
+                download_url = COALESCE(excluded.download_url, roms.download_url),
+                torrent_path = COALESCE(excluded.torrent_path, roms.torrent_path),
+                torrent_file_index = COALESCE(excluded.torrent_file_index, roms.torrent_file_index),
+                crc32 = COALESCE(roms.crc32, excluded.crc32),
+                md5 = COALESCE(roms.md5, excluded.md5),
+                sha1 = COALESCE(roms.sha1, excluded.sha1),
+                boxart_url = COALESCE(roms.boxart_url, excluded.boxart_url),
+                screenshot_url = COALESCE(roms.screenshot_url, excluded.screenshot_url),
+                region = COALESCE(roms.region, excluded.region),
+                language = COALESCE(roms.language, excluded.language),
+                year = COALESCE(roms.year, excluded.year),
+                genre = COALESCE(roms.genre, excluded.genre),
+                updated_at = excluded.updated_at
+            "#,
+        )?;
+
+        for remote in remotes {
+            let id = stable_remote_id(&remote.source, &remote.console, &remote.source_id, &remote.file_name);
+            let game_key = compute_game_key(&remote.clean_title);
+            insert_stmt.execute(params![
+                id,
+                remote.title,
+                remote.clean_title,
+                remote.console,
+                remote.region,
+                remote.language,
+                remote.year,
+                remote.genre,
+                remote.source,
+                remote.source_id,
+                remote.file_name,
+                remote.file_size,
+                remote.download_url,
+                remote.torrent_path,
+                remote.torrent_file_index,
+                remote.crc32.as_deref().map(|s| s.to_lowercase()),
+                remote.md5.as_deref().map(|s| s.to_lowercase()),
+                remote.sha1.as_deref().map(|s| s.to_lowercase()),
+                remote.boxart_url,
+                remote.screenshot_url,
+                now,
+                game_key,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(remotes.len())
+}
+
 pub fn get_favorite_roms(conn: &Connection, limit: usize) -> Result<Vec<RomEntry>> {
     let fetch_lim = (limit * 4).max(limit) as i64;
     let mut stmt = conn.prepare(
@@ -918,48 +996,71 @@ pub fn get_rom_by_local_path(conn: &Connection, path: &str) -> Result<Option<Rom
 }
 
 /// Ordena una lista ya deduplicada según `sort_by` y la relevancia del texto buscado.
+/// Precalcula las claves de ordenación 1 sola vez (O(N)) en lugar de asignar Strings en cada comparación (O(N log N)).
 pub fn sort_rom_entries(entries: &mut [RomEntry], filter: &SearchQuery) {
+    if entries.len() <= 1 {
+        return;
+    }
     let q_norm = strip_latin_diacritics(filter.text.trim()).to_lowercase();
     let sort_mode = filter.sort_by.as_deref().unwrap_or("title_asc");
 
-    let sort_key = |r: &RomEntry| -> String {
-        strip_latin_diacritics(&r.clean_title).to_lowercase()
-    };
+    let keys: Vec<(u8, String)> = entries
+        .iter()
+        .map(|r| {
+            let k = strip_latin_diacritics(&r.clean_title).to_lowercase();
+            let rank = if q_norm.is_empty() {
+                2u8
+            } else if k == q_norm {
+                0u8
+            } else if k.starts_with(&q_norm) {
+                1u8
+            } else {
+                2u8
+            };
+            (rank, k)
+        })
+        .collect();
 
-    let text_rank = |r: &RomEntry| -> u8 {
-        if q_norm.is_empty() {
-            return 2;
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&ia, &ib| {
+        let (ra, ka) = &keys[ia];
+        let (rb, kb) = &keys[ib];
+        match sort_mode {
+            "title_desc" => ra.cmp(rb).then_with(|| kb.cmp(ka)),
+            "year_desc" => ra
+                .cmp(rb)
+                .then_with(|| entries[ib].year.unwrap_or(0).cmp(&entries[ia].year.unwrap_or(0)))
+                .then_with(|| ka.cmp(kb)),
+            "local_first" => {
+                let al = entries[ia].local_path.as_deref().is_some_and(|s| !s.is_empty());
+                let bl = entries[ib].local_path.as_deref().is_some_and(|s| !s.is_empty());
+                bl.cmp(&al)
+                    .then_with(|| entries[ib].is_favorite.cmp(&entries[ia].is_favorite))
+                    .then_with(|| ra.cmp(rb))
+                    .then_with(|| ka.cmp(kb))
+            }
+            _ => ra.cmp(rb).then_with(|| ka.cmp(kb)),
         }
-        let k = sort_key(r);
-        if k == q_norm {
-            0
-        } else if k.starts_with(&q_norm) {
-            1
-        } else {
-            2
-        }
-    };
-
-    entries.sort_by(|a, b| match sort_mode {
-        "title_desc" => text_rank(a)
-            .cmp(&text_rank(b))
-            .then_with(|| sort_key(b).cmp(&sort_key(a))),
-        "year_desc" => text_rank(a)
-            .cmp(&text_rank(b))
-            .then_with(|| b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0)))
-            .then_with(|| sort_key(a).cmp(&sort_key(b))),
-        "local_first" => {
-            let al = a.local_path.as_deref().is_some_and(|s| !s.is_empty());
-            let bl = b.local_path.as_deref().is_some_and(|s| !s.is_empty());
-            bl.cmp(&al)
-                .then_with(|| b.is_favorite.cmp(&a.is_favorite))
-                .then_with(|| text_rank(a).cmp(&text_rank(b)))
-                .then_with(|| sort_key(a).cmp(&sort_key(b)))
-        }
-        _ => text_rank(a)
-            .cmp(&text_rank(b))
-            .then_with(|| sort_key(a).cmp(&sort_key(b))),
     });
+
+    // Aplicar permutación in-place en O(N) sin clonar entradas
+    let mut placed = vec![false; entries.len()];
+    for start in 0..entries.len() {
+        if placed[start] || order[start] == start {
+            placed[start] = true;
+            continue;
+        }
+        let mut cur = start;
+        loop {
+            let next = order[cur];
+            placed[cur] = true;
+            if next == start {
+                break;
+            }
+            entries.swap(cur, next);
+            cur = next;
+        }
+    }
 }
 
 /// Pagina un vector ya deduplicado y ordenado sin perder el total real.
@@ -1213,36 +1314,25 @@ pub fn get_game_variants(
             .any(|e| e.local_path.as_deref().is_some_and(|p| !p.is_empty()));
         let any_verified = entries.iter().any(|e| e.dat_verified);
 
-        entries.sort_by(|a, b| {
-            let a_di = parse_disc_info(&format!("{} {}", a.title, a.file_name));
-            let b_di = parse_disc_info(&format!("{} {}", b.title, b.file_name));
-            let a_playable = !a_di.is_non_playable;
-            let b_playable = !b_di.is_non_playable;
-            let a_disc1 = a_di.disc_number.is_none() || a_di.disc_number == Some(1);
-            let b_disc1 = b_di.disc_number.is_none() || b_di.disc_number == Some(1);
-            let a_local = a.local_path.as_deref().is_some_and(|p| !p.is_empty());
-            let b_local = b.local_path.as_deref().is_some_and(|p| !p.is_empty());
-            b_playable
-                .cmp(&a_playable)
-                .then_with(|| b_disc1.cmp(&a_disc1))
-                .then_with(|| b_local.cmp(&a_local))
-                .then_with(|| {
-                    let sa = SourceSpeedTracker::score_candidate(
-                        &a.source,
-                        a.download_url.as_deref(),
-                        &a.console,
-                        &a.file_name,
-                        has_ps1_bios,
-                    );
-                    let sb = SourceSpeedTracker::score_candidate(
-                        &b.source,
-                        b.download_url.as_deref(),
-                        &b.console,
-                        &b.file_name,
-                        has_ps1_bios,
-                    );
-                    sb.cmp(&sa)
-                })
+        // Precalcular claves de ordenación 1 sola vez por candidato
+        entries.sort_by_cached_key(|e| {
+            let di = parse_disc_info(&format!("{} {}", e.title, e.file_name));
+            let playable = !di.is_non_playable;
+            let disc1 = di.disc_number.is_none() || di.disc_number == Some(1);
+            let local = e.local_path.as_deref().is_some_and(|p| !p.is_empty());
+            let score = SourceSpeedTracker::score_candidate(
+                &e.source,
+                e.download_url.as_deref(),
+                &e.console,
+                &e.file_name,
+                has_ps1_bios,
+            );
+            (
+                std::cmp::Reverse(playable),
+                std::cmp::Reverse(disc1),
+                std::cmp::Reverse(local),
+                std::cmp::Reverse(score),
+            )
         });
 
         // Agrupar discos reales (Disc 1..N) dentro de la región (PS1, Dreamcast, PS2)
@@ -1479,26 +1569,18 @@ pub fn get_ranked_mirrors_for_rom(
         }
     }
 
-    let score_cmp = |a: &RomEntry, b: &RomEntry| {
-        let sa = SourceSpeedTracker::score_candidate(
-            &a.source,
-            a.download_url.as_deref(),
-            &a.console,
-            &a.file_name,
+    let score_key = |e: &RomEntry| {
+        std::cmp::Reverse(SourceSpeedTracker::score_candidate(
+            &e.source,
+            e.download_url.as_deref(),
+            &e.console,
+            &e.file_name,
             has_ps1_bios,
-        );
-        let sb = SourceSpeedTracker::score_candidate(
-            &b.source,
-            b.download_url.as_deref(),
-            &b.console,
-            &b.file_name,
-            has_ps1_bios,
-        );
-        sb.cmp(&sa)
+        ))
     };
 
-    same_region.sort_by(score_cmp);
-    other_regions.sort_by(score_cmp);
+    same_region.sort_by_cached_key(score_key);
+    other_regions.sort_by_cached_key(score_key);
     same_region.extend(other_regions);
     Ok(same_region)
 }
@@ -2104,8 +2186,9 @@ pub fn optimize_database(conn: &Connection) -> Result<()> {
 }
 
 pub fn get_library_stats(conn: &Connection) -> Result<LibraryStats> {
+    // Usa el índice cubriente `idx_roms_console_game_key(console, game_key)` (index-only scan)
     let total_indexed: i64 = conn.query_row(
-        "SELECT COUNT(DISTINCT console || ':' || CASE WHEN game_key != '' THEN game_key ELSE LOWER(clean_title) END) FROM roms",
+        "SELECT COUNT(*) FROM (SELECT 1 FROM roms GROUP BY console, game_key)",
         [],
         |r| r.get(0),
     )?;
@@ -2120,7 +2203,7 @@ pub fn get_library_stats(conn: &Connection) -> Result<LibraryStats> {
         |r| r.get(0),
     )?;
     let favorites_count: i64 = conn.query_row(
-        "SELECT COUNT(DISTINCT console || ':' || CASE WHEN game_key != '' THEN game_key ELSE LOWER(clean_title) END) FROM roms WHERE is_favorite = 1",
+        "SELECT COUNT(*) FROM (SELECT 1 FROM roms WHERE is_favorite = 1 GROUP BY console, game_key)",
         [],
         |r| r.get(0),
     )?;

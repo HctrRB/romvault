@@ -203,26 +203,6 @@ pub fn build_player_info_for_rom_with_config(
     let video_filter = presets::effective_video_filter(console, emulation);
     let volume = presets::effective_volume(emulation);
 
-    if port != 0 {
-        if let Some((core, label)) = ejs_core_for_console_and_file(console, file_name, has_bios) {
-            return PlayerInfo {
-                rom_id: rom_id.to_string(),
-                console: console.to_string(),
-                supported_in_app: true,
-                engine_type: "wasm".to_string(),
-                player_url: format!("http://127.0.0.1:{port}/player/{}", urlencoding::encode(rom_id)),
-                core_name: core.to_string(),
-                engine_label: label.to_string(),
-                core_installed: true,
-                is_downloaded,
-                needs_bios_warning: None,
-                display_mode,
-                video_filter,
-                volume,
-            };
-        }
-    }
-
     if let Some(spec) = cores::native_core_for_console(console, file_name, &bios_dir) {
         let installed = cores::native_cores_dir().join(spec.file_name).exists();
         let needs_bios_warning = if console == "ps2" && spec.uses_hle_fallback {
@@ -252,6 +232,26 @@ pub fn build_player_info_for_rom_with_config(
             video_filter,
             volume,
         };
+    }
+
+    if port != 0 {
+        if let Some((core, label)) = ejs_core_for_console_and_file(console, file_name, has_bios) {
+            return PlayerInfo {
+                rom_id: rom_id.to_string(),
+                console: console.to_string(),
+                supported_in_app: true,
+                engine_type: "wasm".to_string(),
+                player_url: format!("http://127.0.0.1:{port}/player/{}", urlencoding::encode(rom_id)),
+                core_name: core.to_string(),
+                engine_label: label.to_string(),
+                core_installed: true,
+                is_downloaded,
+                needs_bios_warning: None,
+                display_mode,
+                video_filter,
+                volume,
+            };
+        }
     }
 
     PlayerInfo {
@@ -358,6 +358,7 @@ pub async fn start_player_server(
 
     tauri::async_runtime::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let _ = stream.set_nodelay(true);
             let st = state.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = handle_connection(stream, st).await;
@@ -470,13 +471,15 @@ async fn write_response(
     extra_headers: &[(&str, &str)],
     body: &[u8],
     head_only: bool,
+    keep_alive: bool,
 ) -> std::io::Result<()> {
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let mut head = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Connection: close\r\n",
+         Connection: {conn_hdr}\r\n",
         body.len()
     );
     for (k, v) in extra_headers {
@@ -574,6 +577,8 @@ pub fn render_player_html_with_options(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
   <title>{html_title} — ROMVault Player</title>
+  <link rel="preload" href="/ejs/emulator.min.js" as="script" />
+  <link rel="preload" href="/ejs/emulator.min.css" as="style" />
   <style>
     html, body {{
       margin: 0; padding: 0; width: 100vw; height: 100vh;
@@ -847,422 +852,519 @@ pub fn render_player_html_with_options(
 }
 
 async fn handle_connection(mut stream: TcpStream, state: PlayerServerState) -> std::io::Result<()> {
-    let mut header_buf = Vec::with_capacity(4096);
+    let mut read_buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
-    let header_end;
+
     loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        header_buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos + 4;
-            break;
-        }
-        if header_buf.len() > 64 * 1024 {
-            return Ok(());
-        }
-    }
-
-    let head_str = String::from_utf8_lossy(&header_buf[..header_end]).to_string();
-    let mut lines = head_str.lines();
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let head_only = method == "HEAD";
-    let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/");
-
-    let mut content_length: usize = 0;
-    let mut range_header: Option<String> = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_lowercase();
-            if kl == "content-length" {
-                content_length = v.trim().parse().unwrap_or(0);
-            } else if kl == "range" {
-                range_header = Some(v.trim().to_string());
+        // Leer cabeceras HTTP/1.1 (con timeout inactivo en conexiones Keep-Alive reutilizadas)
+        let header_end = loop {
+            if let Some(pos) = read_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
             }
-        }
-    }
+            if read_buf.len() > 64 * 1024 {
+                return Ok(());
+            }
+            let read_res = tokio::time::timeout(Duration::from_secs(15), stream.read(&mut tmp)).await;
+            let n = match read_res {
+                Ok(Ok(0)) | Err(_) => return Ok(()),
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(e),
+            };
+            read_buf.extend_from_slice(&tmp[..n]);
+        };
 
-    if method == "OPTIONS" {
-        return write_response(
-            &mut stream,
-            "204 No Content",
-            "text/plain",
-            &[("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")],
-            &[],
-            true,
-        )
-        .await;
-    }
+        let head_str = String::from_utf8_lossy(&read_buf[..header_end]).to_string();
+        let mut lines = head_str.lines();
+        let request_line = lines.next().unwrap_or("");
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET");
+        let head_only = method == "HEAD";
+        let raw_path = parts.next().unwrap_or("/");
+        let path = raw_path.split('?').next().unwrap_or("/");
 
-    if path == "/health" {
-        return write_response(
-            &mut stream,
-            "200 OK",
-            "application/json",
-            &[],
-            b"{\"ok\":true}",
-            head_only,
-        )
-        .await;
-    }
-
-    // Stream binario de frames RGBA del motor Libretro GL embebido (0 ventanas externas)
-    if path == "/native/stream" {
-        let head = "HTTP/1.1 200 OK\r\n\
-             Content-Type: application/octet-stream\r\n\
-             Cache-Control: no-store\r\n\
-             Access-Control-Allow-Origin: *\r\n\
-             Connection: close\r\n\r\n";
-        stream.write_all(head.as_bytes()).await?;
-        stream.flush().await?;
-        if head_only {
-            return Ok(());
-        }
-
-        let hub = native_host::native_frame_hub();
-        let mut rx = hub.subscribe();
-        let mut last_seq = 0u64;
-
-        loop {
-            let pkt = rx.borrow_and_update().clone();
-            if pkt.seq != 0 && pkt.seq != last_seq && pkt.width > 0 && pkt.height > 0 && !pkt.rgba.is_empty() {
-                last_seq = pkt.seq;
-                let mut hdr = [0u8; 16];
-                hdr[0..4].copy_from_slice(&pkt.width.to_le_bytes());
-                hdr[4..8].copy_from_slice(&pkt.height.to_le_bytes());
-                hdr[8..12].copy_from_slice(&pkt.aspect_x1000.to_le_bytes());
-                hdr[12..16].copy_from_slice(&pkt.flags.to_le_bytes());
-                if stream.write_all(&hdr).await.is_err() || stream.write_all(&pkt.rgba).await.is_err() {
-                    break;
-                }
-                if stream.flush().await.is_err() {
-                    break;
+        let mut content_length: usize = 0;
+        let mut range_header: Option<String> = None;
+        let mut explicit_keep_alive = false;
+        let mut explicit_close = false;
+        let mut has_user_agent = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_lowercase();
+                if kl == "content-length" {
+                    content_length = v.trim().parse().unwrap_or(0);
+                } else if kl == "range" {
+                    range_header = Some(v.trim().to_string());
+                } else if kl == "connection" {
+                    let vl = v.trim().to_lowercase();
+                    if vl.contains("keep-alive") {
+                        explicit_keep_alive = true;
+                    }
+                    if vl.contains("close") {
+                        explicit_close = true;
+                    }
+                } else if kl == "user-agent" {
+                    has_user_agent = true;
                 }
             }
-            if rx.changed().await.is_err() {
-                break;
+        }
+        // Reutilizar socket TCP para navegadores/WebKitGTK (evita 60 handshakes/s en /native/input y /media/)
+        let keep_alive = !explicit_close && (explicit_keep_alive || has_user_agent);
+
+        // Separar el cuerpo ya leído del resto (posible pipeline)
+        let mut body_prefix = read_buf.split_off(header_end);
+        read_buf.clear();
+
+        if method == "OPTIONS" {
+            write_response(
+                &mut stream,
+                "204 No Content",
+                "text/plain",
+                &[("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")],
+                &[],
+                true,
+                keep_alive,
+            )
+            .await?;
+            if !keep_alive {
+                return Ok(());
             }
+            continue;
         }
-        return Ok(());
-    }
 
-    // Canal ultrarrápido de entrada (teclado / ratón táctil 3DS / mando) hacia el motor nativo embebido
-    if path == "/native/input" && method == "POST" {
-        let mut body = header_buf[header_end..].to_vec();
-        let cap = content_length.min(512);
-        while body.len() < cap {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                break;
+        if path == "/health" {
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &[],
+                b"{\"ok\":true}",
+                head_only,
+                keep_alive,
+            )
+            .await?;
+            if !keep_alive {
+                return Ok(());
             }
-            body.extend_from_slice(&tmp[..n]);
+            continue;
         }
-        if body.len() > cap {
-            body.truncate(cap);
-        }
-        let line = String::from_utf8_lossy(&body);
-        let trimmed = line.trim();
-        if trimmed.starts_with("IN ") || trimmed.starts_with("VOLUME ") {
-            let _ = native_host::send_native_command(trimmed);
-        }
-        return write_response(&mut stream, "200 OK", "text/plain", &[], b"ok", false).await;
-    }
 
-    // Telemetría del reproductor embebido para diagnóstico real
-    if path == "/telemetry" && method == "POST" {
-        let mut body = header_buf[header_end..].to_vec();
-        let cap = content_length.min(16 * 1024);
-        while body.len() < cap {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                break;
+        // Stream binario de frames RGBA del motor Libretro GL embebido (1 sola escritura contigua por frame)
+        if path == "/native/stream" {
+            let head = "HTTP/1.1 200 OK\r\n\
+                 Content-Type: application/octet-stream\r\n\
+                 Cache-Control: no-store\r\n\
+                 Access-Control-Allow-Origin: *\r\n\
+                 Connection: close\r\n\r\n";
+            stream.write_all(head.as_bytes()).await?;
+            stream.flush().await?;
+            if head_only {
+                return Ok(());
             }
-            body.extend_from_slice(&tmp[..n]);
-        }
-        if body.len() > cap {
-            body.truncate(cap);
-        }
-        let text = String::from_utf8_lossy(&body);
-        if text.contains("\"error\"") {
-            tracing::error!("[PlayerTelemetry] {text}");
-        } else {
-            tracing::info!("[PlayerTelemetry] {text}");
-        }
-        return write_response(&mut stream, "200 OK", "application/json", &[], b"{\"ok\":true}", false).await;
-    }
 
-    // Portadas y capturas cacheadas localmente (/media/{console}/{file}) — sin errores de assetProtocol
-    if let Some(rel) = path.strip_prefix("/media/") {
-        if rel.contains("..") || rel.starts_with('/') {
-            return write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"Prohibido", head_only).await;
-        }
-        let decoded = urlencoding::decode(rel)
-            .map(|c| c.into_owned())
-            .unwrap_or_else(|_| rel.to_string());
-        if decoded.contains("..") {
-            return write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"Prohibido", head_only).await;
-        }
-        let file_path = state.media_dir.join(&decoded);
-        if !file_path.exists() || !file_path.is_file() {
-            return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Imagen no encontrada", head_only).await;
-        }
-        return serve_file_with_range(
-            &mut stream,
-            &file_path,
-            content_type_for_path(&decoded),
-            None,
-            range_header.as_deref(),
-            head_only,
-        )
-        .await;
-    }
+            let hub = native_host::native_frame_hub();
+            let mut rx = hub.subscribe();
+            let mut last_seq = 0u64;
 
-    // 1. Página del reproductor integrado (sin COOP/COEP para compatibilidad total con WebKitGTK)
-    if let Some(enc_id) = path.strip_prefix("/player/") {
-        let rom_id = urlencoding::decode(enc_id.split('/').next().unwrap_or(enc_id))
-            .unwrap_or_default()
-            .to_string();
-        let rom_opt = state.db.with_conn(|c| get_rom_by_id(c, &rom_id)).ok().flatten();
-        let Some(rom) = rom_opt else {
-            return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"ROM no encontrada", head_only).await;
-        };
-        let has_bios = if rom.console == "ds" {
-            has_full_nds_bios(&state.bios_dir)
-        } else {
-            find_bios_for_console(&state.bios_dir, &rom.console).is_some()
-        };
-        let Some((core, _)) = ejs_core_for_console_and_file(&rom.console, &rom.file_name, has_bios) else {
-            return write_response(&mut stream, "400 Bad Request", "text/plain", &[], b"Consola no soportada en WASM", head_only).await;
-        };
-        let bios_name = find_bios_for_console(&state.bios_dir, &rom.console).map(|(_, n)| n);
-        // Segunda línea de defensa: detectar si el archivo real en disco es ZIP/7z con extensión distinta
-        let effective_file_name = {
-            let mut fname = rom.file_name.clone();
-            if let Some(ref lp) = rom.local_path {
-                if let Ok(mut f) = std::fs::File::open(lp) {
-                    use std::io::Read;
-                    let mut magic = [0u8; 6];
-                    if let Ok(n) = f.read(&mut magic) {
-                        let low = fname.to_lowercase();
-                        if n >= 4 && magic[..4] == [b'P', b'K', 0x03, 0x04] && !low.ends_with(".zip") {
-                            fname.push_str(".zip");
-                        } else if n >= 6 && magic[..6] == [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C] && !low.ends_with(".7z") {
-                            fname.push_str(".7z");
-                        }
+            loop {
+                let pkt = rx.borrow_and_update().clone();
+                if pkt.seq != 0 && pkt.seq != last_seq && pkt.width > 0 && pkt.height > 0 && pkt.wire.len() > 16 {
+                    last_seq = pkt.seq;
+                    if stream.write_all(&pkt.wire).await.is_err() {
+                        break;
+                    }
+                    if stream.flush().await.is_err() {
+                        break;
                     }
                 }
-            }
-            fname
-        };
-        let (emulation_cfg, ui_lang) = state
-            .config
-            .read()
-            .map(|c| (c.emulation.clone(), c.general.language.clone()))
-            .unwrap_or_else(|_| (EmulationConfig::default(), "es".to_string()));
-        let html = render_player_html_with_options(
-            &rom.id,
-            &rom.console,
-            &rom.clean_title,
-            core,
-            &effective_file_name,
-            bios_name.as_deref(),
-            &emulation_cfg,
-            &ui_lang,
-        );
-        return write_response(
-            &mut stream,
-            "200 OK",
-            "text/html; charset=utf-8",
-            &[("Cache-Control", "no-store")],
-            html.as_bytes(),
-            head_only,
-        )
-        .await;
-    }
-
-    // 2. Streaming local de la ROM con soporte real de HEAD y HTTP Range (/rom/{id} o /rom/{id}/{file})
-    if let Some(rest) = path.strip_prefix("/rom/") {
-        let enc_id = rest.split('/').next().unwrap_or(rest);
-        let rom_id = urlencoding::decode(enc_id).unwrap_or_default().to_string();
-        let rom_opt = state.db.with_conn(|c| get_rom_by_id(c, &rom_id)).ok().flatten();
-        let Some(rom) = rom_opt else {
-            return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"ROM no encontrada", head_only).await;
-        };
-        let Some(lp) = rom.local_path else {
-            return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"ROM no descargada", head_only).await;
-        };
-        let file_path = Path::new(&lp);
-        if !file_path.exists() {
-            return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Archivo local no existe", head_only).await;
-        }
-        return serve_file_with_range(
-            &mut stream,
-            file_path,
-            content_type_for_path(&rom.file_name),
-            Some(&rom.file_name),
-            range_header.as_deref(),
-            head_only,
-        )
-        .await;
-    }
-
-    // 3. BIOS local / packs ZIP en memoria (/bios/{console} o /bios/{console}/{bios_name})
-    if let Some(rest) = path.strip_prefix("/bios/") {
-        let mut segs = rest.split('/');
-        let seg = segs.next().unwrap_or(rest);
-        let req_file = segs.next().unwrap_or("");
-        let console = match seg {
-            "psx" | "ps1" => "ps1",
-            "nds" | "ds" => "ds",
-            other => other,
-        };
-
-        if console == "ps1" {
-            if req_file == "ps1_bios.zip" {
-                if let Some(zip_bytes) = bios::build_ps1_bios_zip(&state.bios_dir) {
-                    return write_response(
-                        &mut stream,
-                        "200 OK",
-                        "application/zip",
-                        &[("Cache-Control", "no-store")],
-                        &zip_bytes,
-                        head_only,
-                    )
-                    .await;
-                }
-                return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Sin BIOS PS1", head_only).await;
-            }
-            if !req_file.is_empty() {
-                if let Some(data) = bios::resolve_ps1_bios_file(&state.bios_dir, req_file) {
-                    return write_response(
-                        &mut stream,
-                        "200 OK",
-                        "application/octet-stream",
-                        &[("Cache-Control", "no-store")],
-                        &data,
-                        head_only,
-                    )
-                    .await;
+                if rx.changed().await.is_err() {
+                    break;
                 }
             }
+            return Ok(());
         }
 
-        if console == "ds" && req_file == "nds_bios.zip" {
-            if let Some(zip_bytes) = bios::build_nds_bios_zip(&state.bios_dir) {
-                return write_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/zip",
-                    &[("Cache-Control", "no-store")],
-                    &zip_bytes,
-                    head_only,
-                )
-                .await;
+        // Canal ultrarrápido de entrada (teclado / ratón táctil 3DS / mando) con Keep-Alive persistente
+        if path == "/native/input" && method == "POST" {
+            let cap = content_length.min(512);
+            while body_prefix.len() < cap {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                body_prefix.extend_from_slice(&tmp[..n]);
             }
-            return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Sin BIOS NDS completa", head_only).await;
+            if body_prefix.len() > cap {
+                read_buf.extend_from_slice(&body_prefix[cap..]);
+                body_prefix.truncate(cap);
+            }
+            let line = String::from_utf8_lossy(&body_prefix);
+            let trimmed = line.trim();
+            if trimmed.starts_with("IN ") || trimmed.starts_with("VOLUME ") {
+                let _ = native_host::send_native_command(trimmed);
+            }
+            write_response(&mut stream, "200 OK", "text/plain", &[], b"ok", false, keep_alive).await?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
         }
 
-        if let Some((bp, bname)) = find_bios_for_console(&state.bios_dir, console) {
-            return serve_file_with_range(
+        // Telemetría del reproductor embebido para diagnóstico real
+        if path == "/telemetry" && method == "POST" {
+            let cap = content_length.min(16 * 1024);
+            while body_prefix.len() < cap {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                body_prefix.extend_from_slice(&tmp[..n]);
+            }
+            if body_prefix.len() > cap {
+                read_buf.extend_from_slice(&body_prefix[cap..]);
+                body_prefix.truncate(cap);
+            }
+            let text = String::from_utf8_lossy(&body_prefix);
+            if text.contains("\"error\"") {
+                tracing::error!("[PlayerTelemetry] {text}");
+            } else {
+                tracing::info!("[PlayerTelemetry] {text}");
+            }
+            write_response(&mut stream, "200 OK", "application/json", &[], b"{\"ok\":true}", false, keep_alive).await?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        // Portadas y capturas cacheadas localmente (/media/{console}/{file}) con caché HTTP 24h
+        if let Some(rel) = path.strip_prefix("/media/") {
+            if rel.contains("..") || rel.starts_with('/') {
+                write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"Prohibido", head_only, keep_alive).await?;
+                if !keep_alive { return Ok(()); }
+                continue;
+            }
+            let decoded = urlencoding::decode(rel)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| rel.to_string());
+            if decoded.contains("..") {
+                write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"Prohibido", head_only, keep_alive).await?;
+                if !keep_alive { return Ok(()); }
+                continue;
+            }
+            let file_path = state.media_dir.join(&decoded);
+            if !tokio::fs::try_exists(&file_path).await.unwrap_or(false) {
+                write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Imagen no encontrada", head_only, keep_alive).await?;
+                if !keep_alive { return Ok(()); }
+                continue;
+            }
+            serve_file_with_range_and_cc(
                 &mut stream,
-                &bp,
-                "application/octet-stream",
-                Some(&bname),
-                range_header.as_deref(),
-                head_only,
-            )
-            .await;
-        }
-        return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Sin BIOS", head_only).await;
-    }
-
-    // 4. Save states persistentes (GET / HEAD / POST)
-    if let Some(enc_id) = path.strip_prefix("/state/") {
-        let rom_id = urlencoding::decode(enc_id).unwrap_or_default().to_string();
-        let safe_id: String = rom_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
-        let state_path = state.states_dir.join(format!("{safe_id}.state"));
-        return handle_binary_store(&mut stream, method, head_only, &state_path, &header_buf[header_end..], content_length, 64 * 1024 * 1024).await;
-    }
-
-    // 5. Partidas guardadas SRAM persistentes (/sram/{id})
-    if let Some(enc_id) = path.strip_prefix("/sram/") {
-        let rom_id = urlencoding::decode(enc_id).unwrap_or_default().to_string();
-        let safe_id: String = rom_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
-        let sram_path = state.saves_dir.join(format!("{safe_id}.srm"));
-        return handle_binary_store(&mut stream, method, head_only, &sram_path, &header_buf[header_end..], content_length, 16 * 1024 * 1024).await;
-    }
-
-    // 6. Proxy + caché offline de EmulatorJS (WASM cores, UI y loader.js)
-    if let Some(rel) = path.strip_prefix("/ejs/") {
-        if rel.contains("..") {
-            return write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"Prohibido", head_only).await;
-        }
-        let cache_file = state.ejs_cache_dir.join(rel);
-        let ctype = content_type_for_path(rel);
-        if cache_file.exists() {
-            return serve_file_with_range_and_cc(
-                &mut stream,
-                &cache_file,
-                ctype,
+                &file_path,
+                content_type_for_path(&decoded),
                 None,
                 range_header.as_deref(),
                 head_only,
-                Some("public, max-age=31536000"),
+                Some("public, max-age=86400"),
+                keep_alive,
             )
-            .await;
+            .await?;
+            if !keep_alive { return Ok(()); }
+            continue;
         }
-        let upstream = format!("{}{rel}", state.ejs_upstream_base);
-        // Los cores WASM pesan varios MB: usar timeout largo dedicado
-        if let Ok(resp) = state
-            .client
-            .get(&upstream)
-            .timeout(Duration::from_secs(120))
-            .send()
+
+        // 1. Página del reproductor integrado (sin COOP/COEP para compatibilidad total con WebKitGTK)
+        if let Some(enc_id) = path.strip_prefix("/player/") {
+            let rom_id = urlencoding::decode(enc_id.split('/').next().unwrap_or(enc_id))
+                .unwrap_or_default()
+                .to_string();
+            let db_c = state.db.clone();
+            let rid_c = rom_id.clone();
+            let rom_opt = tokio::task::spawn_blocking(move || {
+                db_c.with_read_conn(|c| get_rom_by_id(c, &rid_c)).ok().flatten()
+            })
             .await
-        {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
-                    if let Some(parent) = cache_file.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+            .ok()
+            .flatten();
+            let Some(rom) = rom_opt else {
+                write_response(&mut stream, "404 Not Found", "text/plain", &[], b"ROM no encontrada", head_only, keep_alive).await?;
+                if !keep_alive { return Ok(()); }
+                continue;
+            };
+            let bios_dir_c = state.bios_dir.clone();
+            let console_c = rom.console.clone();
+            let file_name_c = rom.file_name.clone();
+            let local_path_c = rom.local_path.clone();
+            let (has_bios, bios_name, effective_file_name) = tokio::task::spawn_blocking(move || {
+                let hb = if console_c == "ds" {
+                    has_full_nds_bios(&bios_dir_c)
+                } else {
+                    find_bios_for_console(&bios_dir_c, &console_c).is_some()
+                };
+                let bn = find_bios_for_console(&bios_dir_c, &console_c).map(|(_, n)| n);
+                let mut fname = file_name_c;
+                if let Some(ref lp) = local_path_c {
+                    if let Ok(mut f) = std::fs::File::open(lp) {
+                        use std::io::Read;
+                        let mut magic = [0u8; 6];
+                        if let Ok(n) = f.read(&mut magic) {
+                            let low = fname.to_lowercase();
+                            if n >= 4 && magic[..4] == [b'P', b'K', 0x03, 0x04] && !low.ends_with(".zip") {
+                                fname.push_str(".zip");
+                            } else if n >= 6 && magic[..6] == [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C] && !low.ends_with(".7z") {
+                                fname.push_str(".7z");
+                            }
+                        }
                     }
-                    let _ = std::fs::write(&cache_file, &bytes);
-                    return write_response(
-                        &mut stream,
-                        "200 OK",
-                        ctype,
-                        &[("Cache-Control", "public, max-age=31536000")],
-                        &bytes,
-                        head_only,
-                    )
-                    .await;
+                }
+                (hb, bn, fname)
+            })
+            .await
+            .unwrap_or((false, None, rom.file_name.clone()));
+
+            let Some((core, _)) = ejs_core_for_console_and_file(&rom.console, &rom.file_name, has_bios) else {
+                write_response(&mut stream, "400 Bad Request", "text/plain", &[], b"Consola no soportada en WASM", head_only, keep_alive).await?;
+                if !keep_alive { return Ok(()); }
+                continue;
+            };
+            let (emulation_cfg, ui_lang) = state
+                .config
+                .read()
+                .map(|c| (c.emulation.clone(), c.general.language.clone()))
+                .unwrap_or_else(|_| (EmulationConfig::default(), "es".to_string()));
+            let html = render_player_html_with_options(
+                &rom.id,
+                &rom.console,
+                &rom.clean_title,
+                core,
+                &effective_file_name,
+                bios_name.as_deref(),
+                &emulation_cfg,
+                &ui_lang,
+            );
+            write_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[("Cache-Control", "no-store")],
+                html.as_bytes(),
+                head_only,
+                keep_alive,
+            )
+            .await?;
+            if !keep_alive { return Ok(()); }
+            continue;
+        }
+
+        // 2. Streaming local de la ROM con soporte real de HEAD y HTTP Range (/rom/{id} o /rom/{id}/{file})
+        if let Some(rest) = path.strip_prefix("/rom/") {
+            let enc_id = rest.split('/').next().unwrap_or(rest);
+            let rom_id = urlencoding::decode(enc_id).unwrap_or_default().to_string();
+            let db_c = state.db.clone();
+            let rom_opt = tokio::task::spawn_blocking(move || {
+                db_c.with_read_conn(|c| get_rom_by_id(c, &rom_id)).ok().flatten()
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(rom) = rom_opt else {
+                write_response(&mut stream, "404 Not Found", "text/plain", &[], b"ROM no encontrada", head_only, keep_alive).await?;
+                if !keep_alive { return Ok(()); }
+                continue;
+            };
+            let Some(lp) = rom.local_path else {
+                write_response(&mut stream, "404 Not Found", "text/plain", &[], b"ROM no descargada", head_only, keep_alive).await?;
+                if !keep_alive { return Ok(()); }
+                continue;
+            };
+            let file_path = Path::new(&lp);
+            if !tokio::fs::try_exists(file_path).await.unwrap_or(false) {
+                write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Archivo local no existe", head_only, keep_alive).await?;
+                if !keep_alive { return Ok(()); }
+                continue;
+            }
+            serve_file_with_range_and_cc(
+                &mut stream,
+                file_path,
+                content_type_for_path(&rom.file_name),
+                Some(&rom.file_name),
+                range_header.as_deref(),
+                head_only,
+                None,
+                keep_alive,
+            )
+            .await?;
+            if !keep_alive { return Ok(()); }
+            continue;
+        }
+
+        // 3. BIOS local / packs ZIP en memoria (/bios/{console} o /bios/{console}/{bios_name})
+        if let Some(rest) = path.strip_prefix("/bios/") {
+            let mut segs = rest.split('/');
+            let seg = segs.next().unwrap_or(rest);
+            let req_file = segs.next().unwrap_or("");
+            let console = match seg {
+                "psx" | "ps1" => "ps1",
+                "nds" | "ds" => "ds",
+                other => other,
+            };
+
+            if console == "ps1" {
+                if req_file == "ps1_bios.zip" {
+                    let bd = state.bios_dir.clone();
+                    if let Ok(Some(zip_bytes)) = tokio::task::spawn_blocking(move || bios::build_ps1_bios_zip(&bd)).await {
+                        write_response(&mut stream, "200 OK", "application/zip", &[("Cache-Control", "no-store")], &zip_bytes, head_only, keep_alive).await?;
+                        if !keep_alive { return Ok(()); }
+                        continue;
+                    }
+                    write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Sin BIOS PS1", head_only, keep_alive).await?;
+                    if !keep_alive { return Ok(()); }
+                    continue;
+                }
+                if !req_file.is_empty() {
+                    let bd = state.bios_dir.clone();
+                    let rf = req_file.to_string();
+                    if let Ok(Some(data)) = tokio::task::spawn_blocking(move || bios::resolve_ps1_bios_file(&bd, &rf)).await {
+                        write_response(&mut stream, "200 OK", "application/octet-stream", &[("Cache-Control", "no-store")], &data, head_only, keep_alive).await?;
+                        if !keep_alive { return Ok(()); }
+                        continue;
+                    }
                 }
             }
-        }
-        return write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Recurso EmulatorJS no encontrado", head_only).await;
-    }
 
-    write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Ruta no encontrada", head_only).await
+            if console == "ds" && req_file == "nds_bios.zip" {
+                let bd = state.bios_dir.clone();
+                if let Ok(Some(zip_bytes)) = tokio::task::spawn_blocking(move || bios::build_nds_bios_zip(&bd)).await {
+                    write_response(&mut stream, "200 OK", "application/zip", &[("Cache-Control", "no-store")], &zip_bytes, head_only, keep_alive).await?;
+                    if !keep_alive { return Ok(()); }
+                    continue;
+                }
+                write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Sin BIOS NDS completa", head_only, keep_alive).await?;
+                if !keep_alive { return Ok(()); }
+                continue;
+            }
+
+            if let Some((bp, bname)) = find_bios_for_console(&state.bios_dir, console) {
+                serve_file_with_range_and_cc(
+                    &mut stream,
+                    &bp,
+                    "application/octet-stream",
+                    Some(&bname),
+                    range_header.as_deref(),
+                    head_only,
+                    None,
+                    keep_alive,
+                )
+                .await?;
+                if !keep_alive { return Ok(()); }
+                continue;
+            }
+            write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Sin BIOS", head_only, keep_alive).await?;
+            if !keep_alive { return Ok(()); }
+            continue;
+        }
+
+        // 4. Save states persistentes (GET / HEAD / POST)
+        if let Some(enc_id) = path.strip_prefix("/state/") {
+            let rom_id = urlencoding::decode(enc_id).unwrap_or_default().to_string();
+            let safe_id: String = rom_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            let state_path = state.states_dir.join(format!("{safe_id}.state"));
+            handle_binary_store(&mut stream, method, head_only, &state_path, &mut body_prefix, &mut read_buf, content_length, 64 * 1024 * 1024, keep_alive).await?;
+            if !keep_alive { return Ok(()); }
+            continue;
+        }
+
+        // 5. Partidas guardadas SRAM persistentes (/sram/{id})
+        if let Some(enc_id) = path.strip_prefix("/sram/") {
+            let rom_id = urlencoding::decode(enc_id).unwrap_or_default().to_string();
+            let safe_id: String = rom_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            let sram_path = state.saves_dir.join(format!("{safe_id}.srm"));
+            handle_binary_store(&mut stream, method, head_only, &sram_path, &mut body_prefix, &mut read_buf, content_length, 16 * 1024 * 1024, keep_alive).await?;
+            if !keep_alive { return Ok(()); }
+            continue;
+        }
+
+        // 6. Proxy + caché offline de EmulatorJS (WASM cores, UI y loader.js)
+        if let Some(rel) = path.strip_prefix("/ejs/") {
+            if rel.contains("..") {
+                write_response(&mut stream, "403 Forbidden", "text/plain", &[], b"Prohibido", head_only, keep_alive).await?;
+                if !keep_alive { return Ok(()); }
+                continue;
+            }
+            let cache_file = state.ejs_cache_dir.join(rel);
+            let ctype = content_type_for_path(rel);
+            if tokio::fs::try_exists(&cache_file).await.unwrap_or(false) {
+                serve_file_with_range_and_cc(
+                    &mut stream,
+                    &cache_file,
+                    ctype,
+                    None,
+                    range_header.as_deref(),
+                    head_only,
+                    Some("public, max-age=31536000"),
+                    keep_alive,
+                )
+                .await?;
+                if !keep_alive { return Ok(()); }
+                continue;
+            }
+            let upstream = format!("{}{rel}", state.ejs_upstream_base);
+            if let Ok(resp) = state
+                .client
+                .get(&upstream)
+                .timeout(Duration::from_secs(120))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if let Some(parent) = cache_file.parent() {
+                            let _ = tokio::fs::create_dir_all(parent).await;
+                        }
+                        let _ = tokio::fs::write(&cache_file, &bytes).await;
+                        write_response(
+                            &mut stream,
+                            "200 OK",
+                            ctype,
+                            &[("Cache-Control", "public, max-age=31536000")],
+                            &bytes,
+                            head_only,
+                            keep_alive,
+                        )
+                        .await?;
+                        if !keep_alive { return Ok(()); }
+                        continue;
+                    }
+                }
+            }
+            write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Recurso EmulatorJS no encontrado", head_only, keep_alive).await?;
+            if !keep_alive { return Ok(()); }
+            continue;
+        }
+
+        write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Ruta no encontrada", head_only, keep_alive).await?;
+        if !keep_alive {
+            return Ok(());
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_binary_store(
     stream: &mut TcpStream,
     method: &str,
     head_only: bool,
     target_path: &Path,
-    initial_body: &[u8],
+    body: &mut Vec<u8>,
+    leftover: &mut Vec<u8>,
     content_length: usize,
     max_bytes: usize,
+    keep_alive: bool,
 ) -> std::io::Result<()> {
     if method == "POST" {
         if content_length > max_bytes {
@@ -1273,11 +1375,11 @@ async fn handle_binary_store(
                 &[],
                 b"Archivo demasiado grande",
                 false,
+                false,
             )
             .await;
         }
-        let mut body = initial_body.to_vec();
-        let mut tmp = [0u8; 8192];
+        let mut tmp = [0u8; 16384];
         while body.len() < content_length {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
@@ -1292,33 +1394,25 @@ async fn handle_binary_store(
                     &[],
                     b"Archivo demasiado grande",
                     false,
+                    false,
                 )
                 .await;
             }
         }
         if content_length > 0 && body.len() > content_length {
+            leftover.extend_from_slice(&body[content_length..]);
             body.truncate(content_length);
         }
-        let _ = std::fs::write(target_path, &body);
-        write_response(stream, "200 OK", "application/json", &[], b"{\"saved\":true}", false).await
-    } else if target_path.exists() {
-        serve_file_with_range(stream, target_path, "application/octet-stream", None, None, head_only).await
+        let _ = tokio::fs::write(target_path, body.as_slice()).await;
+        write_response(stream, "200 OK", "application/json", &[], b"{\"saved\":true}", false, keep_alive).await
+    } else if tokio::fs::try_exists(target_path).await.unwrap_or(false) {
+        serve_file_with_range_and_cc(stream, target_path, "application/octet-stream", None, None, head_only, None, keep_alive).await
     } else {
-        write_response(stream, "404 Not Found", "text/plain", &[], b"No encontrado", head_only).await
+        write_response(stream, "404 Not Found", "text/plain", &[], b"No encontrado", head_only, keep_alive).await
     }
 }
 
-async fn serve_file_with_range(
-    stream: &mut TcpStream,
-    file_path: &Path,
-    ctype: &str,
-    download_name: Option<&str>,
-    range_header: Option<&str>,
-    head_only: bool,
-) -> std::io::Result<()> {
-    serve_file_with_range_and_cc(stream, file_path, ctype, download_name, range_header, head_only, None).await
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn serve_file_with_range_and_cc(
     stream: &mut TcpStream,
     file_path: &Path,
@@ -1327,6 +1421,7 @@ async fn serve_file_with_range_and_cc(
     range_header: Option<&str>,
     head_only: bool,
     cache_control: Option<&str>,
+    keep_alive: bool,
 ) -> std::io::Result<()> {
     let mut file = tokio::fs::File::open(file_path).await?;
     let total = file.metadata().await?.len();
@@ -1345,13 +1440,14 @@ async fn serve_file_with_range_and_cc(
     };
 
     let len = if total == 0 { 0 } else { end.saturating_sub(start) + 1 };
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let mut head = format!(
         "HTTP/1.1 {}\r\n\
          Content-Type: {ctype}\r\n\
          Content-Length: {len}\r\n\
          Accept-Ranges: bytes\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Connection: close\r\n",
+         Connection: {conn_hdr}\r\n",
         if is_partial { "206 Partial Content" } else { "200 OK" }
     );
     if let Some(cc) = cache_control {
@@ -1373,7 +1469,9 @@ async fn serve_file_with_range_and_cc(
 
     file.seek(std::io::SeekFrom::Start(start)).await?;
     let mut remaining = len;
-    let mut buf = vec![0u8; 64 * 1024];
+    // Buffer de 512 KB (reduce 8x los roundtrips al pool bloqueante de Tokio al servir ISOs/CHDs grandes)
+    let buf_cap = (remaining as usize).clamp(4096, 512 * 1024);
+    let mut buf = vec![0u8; buf_cap];
     while remaining > 0 {
         let to_read = (remaining as usize).min(buf.len());
         let n = file.read(&mut buf[..to_read]).await?;
@@ -1407,15 +1505,15 @@ mod tests {
         assert!(ejs_core_for_console_and_file("ps2", "gow.iso", false).is_none());
         assert!(ejs_core_for_console_and_file("3ds", "oot.3ds", false).is_none());
 
-        // Todas las 10 consolas deben figurar como supported_in_app: true
+        // Todas las 10 consolas deben figurar como supported_in_app: true y usar motor nativo x86_64 JIT por defecto
         for (c, fname, expected_engine) in [
-            ("snes", "smw.sfc", "wasm"),
-            ("n64", "mk64.z64", "wasm"),
-            ("gba", "aladdin.gba", "wasm"),
-            ("gb", "catrap.gb", "wasm"),
-            ("gbc", "1942.gbc", "wasm"),
-            ("ds", "uno.nds", "wasm"),
-            ("ps1", "bof4.chd", "wasm"),
+            ("snes", "smw.sfc", "native"),
+            ("n64", "mk64.z64", "native"),
+            ("gba", "aladdin.gba", "native"),
+            ("gb", "catrap.gb", "native"),
+            ("gbc", "1942.gbc", "native"),
+            ("ds", "uno.nds", "native"),
+            ("ps1", "bof4.chd", "native"),
             ("ps1", "pepsi.7z", "native"),
             ("dreamcast", "sonic.gdi", "native"),
             ("ps2", "cvs2.iso", "native"),
@@ -1627,5 +1725,27 @@ mod tests {
             find_bios_for_console(&bios_dir, "ps1").map(|(_, n)| n),
             Some("scph5501.bin".to_string())
         );
+
+        // 7. Reutilización de conexión HTTP/1.1 Keep-Alive en el mismo socket (ej. /native/input + /health)
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(
+            b"POST /native/input HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Length: 4\r\n\r\nIN 0",
+        )
+        .await
+        .unwrap();
+        let mut buf1 = [0u8; 512];
+        let n1 = s.read(&mut buf1).await.unwrap();
+        let r1 = String::from_utf8_lossy(&buf1[..n1]);
+        assert!(r1.starts_with("HTTP/1.1 200 OK"));
+        assert!(r1.contains("Connection: keep-alive"));
+        // Segunda petición sobre el MISMO socket TCP
+        s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).await.unwrap();
+        let r2 = String::from_utf8_lossy(&rest);
+        assert!(r2.starts_with("HTTP/1.1 200 OK"));
+        assert!(r2.contains("{\"ok\":true}"));
     }
 }

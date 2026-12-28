@@ -25,7 +25,7 @@ fn hash_reader<R: Read>(mut reader: R) -> Result<(u64, String, String, String)> 
     let mut crc = Crc32Hasher::new();
     let mut md5 = Md5::new();
     let mut sha1 = Sha1::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
 
     loop {
@@ -65,7 +65,7 @@ pub fn is_archive_junk(name: &str) -> bool {
 /// Si el archivo es `.zip` y contiene exactamente un archivo ROM no-basura, también hashea la ROM descomprimida.
 pub fn compute_hashes(path: &Path) -> Result<FileHashes> {
     let file = File::open(path)?;
-    let (size, crc32, md5, sha1) = hash_reader(BufReader::new(file))?;
+    let (size, crc32, md5, sha1) = hash_reader(BufReader::with_capacity(256 * 1024, file))?;
 
     let mut inner_name = None;
     let mut inner_size = None;

@@ -55,11 +55,18 @@ export async function loadConsolesAndStats() {
 	return inFlightStats;
 }
 
-let repairRanThisSession = false;
 const attemptedCoverIds = new Set<string>();
 const pendingCoverQueue: string[] = [];
 let activeCoverWorkers = 0;
 const MAX_COVER_WORKERS = 3;
+
+const consoleMetaMap = $derived.by(() => {
+	const map = new Map<string, ConsoleMeta>();
+	for (const c of libraryState.consoles) {
+		map.set(c.id, c);
+	}
+	return map;
+});
 
 function pumpCoverQueue() {
 	while (activeCoverWorkers < MAX_COVER_WORKERS && pendingCoverQueue.length > 0) {
@@ -101,22 +108,8 @@ export async function loadHomeShelves(force = false) {
 			const firstNonEmpty = shelves.find((s) => s.items.length > 0);
 			if (firstNonEmpty) libraryState.featured = firstNonEmpty.items[0];
 		}
-		await loadConsolesAndStats();
-
-		// Lanzar auditoría/reparación silenciosa de portadas en segundo plano una vez por sesión
-		if (!repairRanThisSession) {
-			repairRanThisSession = true;
-			api.repairBoxarts()
-				.then(async (res) => {
-					if (res.updated > 0) {
-						const refreshed = await api.getHomeShelves();
-						libraryState.shelves = refreshed;
-						addToast(`Portadas actualizadas automáticamente (${res.updated})`, 'success');
-					}
-				})
-				.catch(() => {
-					// no bloquear inicio si GitHub no responde
-				});
+		if (libraryState.consoles.length === 0 || !libraryState.stats) {
+			void loadConsolesAndStats();
 		}
 	} catch (err) {
 		console.error('Error cargando estantes de inicio:', err);
@@ -127,7 +120,7 @@ export async function loadHomeShelves(force = false) {
 }
 
 export function consoleMetaById(id: string): ConsoleMeta | undefined {
-	return libraryState.consoles.find((c) => c.id === id);
+	return consoleMetaMap.get(id);
 }
 
 export function updateRomInShelves(updated: RomEntry) {

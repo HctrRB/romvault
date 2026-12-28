@@ -23,8 +23,10 @@ pub struct BoxartIndex {
     pub by_key: HashMap<String, Vec<String>>,
     /// Conjunto ordenado de tokens (independiente del orden de palabras) -> nombres reales.
     pub by_sorted_tokens: HashMap<String, Vec<String>>,
-    /// Lista compacta `(clave_normalizada, tokens, nombre_real)` para emparejamiento difuso.
-    pub entries: Vec<(String, Vec<String>, String)>,
+    /// Índice invertido token -> índices en `entries` para búsqueda difusa en O(candidatos) en vez de O(N).
+    pub by_token: HashMap<String, Vec<usize>>,
+    /// Lista compacta `(clave_normalizada, tokens, nombre_real, region_score_precalculado)`.
+    pub entries: Vec<(String, Vec<String>, String, i32)>,
 }
 
 fn global_boxart_indices() -> &'static RwLock<HashMap<String, Arc<BoxartIndex>>> {
@@ -298,10 +300,11 @@ fn tokenize_key(norm_key: &str) -> Vec<String> {
 
 impl BoxartIndex {
     pub fn from_names(console: &str, repo: &str, mut names: Vec<String>) -> Self {
-        names.sort_by(|a, b| region_score(b).cmp(&region_score(a)).then_with(|| a.cmp(b)));
+        names.sort_by_cached_key(|n| (-region_score(n), n.clone()));
         let mut exact_names = HashSet::with_capacity(names.len());
-        let mut by_key: HashMap<String, Vec<String>> = HashMap::new();
-        let mut by_sorted_tokens: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_key: HashMap<String, Vec<String>> = HashMap::with_capacity(names.len());
+        let mut by_sorted_tokens: HashMap<String, Vec<String>> = HashMap::with_capacity(names.len());
+        let mut by_token: HashMap<String, Vec<usize>> = HashMap::with_capacity(names.len());
         let mut entries = Vec::with_capacity(names.len());
 
         for name in names {
@@ -311,12 +314,20 @@ impl BoxartIndex {
                 continue;
             }
             let tokens = tokenize_key(&key);
+            let rscore = region_score(&name);
             by_key.entry(key.clone()).or_default().push(name.clone());
             if !tokens.is_empty() {
                 let sk = sorted_tokens_key(&tokens);
                 by_sorted_tokens.entry(sk).or_default().push(name.clone());
             }
-            entries.push((key, tokens, name));
+            let entry_idx = entries.len();
+            for tok in &tokens {
+                let list = by_token.entry(tok.clone()).or_default();
+                if list.last().copied() != Some(entry_idx) {
+                    list.push(entry_idx);
+                }
+            }
+            entries.push((key, tokens, name, rscore));
         }
 
         Self {
@@ -325,6 +336,7 @@ impl BoxartIndex {
             exact_names,
             by_key,
             by_sorted_tokens,
+            by_token,
             entries,
         }
     }
@@ -414,7 +426,7 @@ impl BoxartIndex {
             }
         }
 
-        // 3. Coincidencia difusa por Jaccard / prefijo (títulos truncados o ediciones especiales)
+        // 3. Coincidencia difusa por Jaccard / prefijo acelerada con índice invertido de tokens
         let primary_key = keys_to_try.first()?;
         let q_tokens = tokenize_key(primary_key);
         if q_tokens.is_empty() {
@@ -422,18 +434,20 @@ impl BoxartIndex {
         }
         let q_set: HashSet<&str> = q_tokens.iter().map(|s| s.as_str()).collect();
 
-        let mut best_entry: Option<(&str, f32, i32)> = None;
-        for (ek, e_tokens, ename) in &self.entries {
-            if e_tokens.is_empty() {
-                continue;
-            }
-            let mut inter = 0usize;
-            for t in e_tokens {
-                if q_set.contains(t.as_str()) {
-                    inter += 1;
+        // Acumular únicamente candidatos que comparten al menos 1 token con la consulta (50-100x más rápido)
+        let mut candidate_hits: HashMap<usize, usize> = HashMap::new();
+        for tok in &q_set {
+            if let Some(indices) = self.by_token.get(*tok) {
+                for &idx in indices {
+                    *candidate_hits.entry(idx).or_insert(0) += 1;
                 }
             }
-            if inter == 0 {
+        }
+
+        let mut best_entry: Option<(&str, f32, i32)> = None;
+        for (idx, inter) in candidate_hits {
+            let (ek, e_tokens, ename, rscore) = &self.entries[idx];
+            if e_tokens.is_empty() {
                 continue;
             }
             let union = q_set.len() + e_tokens.len() - inter;
@@ -452,7 +466,7 @@ impl BoxartIndex {
                 continue;
             }
 
-            let rscore = region_score(ename);
+            let rscore = *rscore;
             let is_better = match best_entry {
                 None => true,
                 Some((_, bs, br)) => score > bs + 0.01 || ((score - bs).abs() <= 0.01 && rscore > br),

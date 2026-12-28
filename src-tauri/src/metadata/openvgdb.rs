@@ -228,9 +228,29 @@ pub fn lookup_openvgdb_for_console(
 }
 
 /// Rellena en lote `description`, `year`, `genre` y `developer` en `romvault.db`
-/// usando `openvgdb.sqlite` offline (emparejamiento normalizado sin tildes ni artículos, ~80 ms).
+/// usando `openvgdb.sqlite` offline (emparejamiento normalizado sin tildes ni artículos).
+/// Comprueba primero si hay ROMs sin sinopsis antes de cargar las 24k filas de OpenVGDB.
 pub fn backfill_metadata_from_openvgdb(db: &Database, openvgdb_file: &Path) -> Result<usize> {
     if !openvgdb_file.exists() {
+        return Ok(0);
+    }
+
+    let missing_rows: Vec<(String, String, String, String)> = db.with_read_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, console, clean_title, game_key FROM roms WHERE description IS NULL OR TRIM(description) = ''",
+        )?;
+        let iter = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3).unwrap_or_default(),
+            ))
+        })?;
+        Ok(iter.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+
+    if missing_rows.is_empty() {
         return Ok(0);
     }
 
@@ -314,21 +334,6 @@ pub fn backfill_metadata_from_openvgdb(db: &Database, openvgdb_file: &Path) -> R
             }
         }
     }
-
-    let missing_rows: Vec<(String, String, String, String)> = db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, console, clean_title, game_key FROM roms WHERE description IS NULL OR TRIM(description) = ''",
-        )?;
-        let iter = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3).unwrap_or_default(),
-            ))
-        })?;
-        Ok(iter.collect::<rusqlite::Result<Vec<_>>>()?)
-    })?;
 
     let mut updates: Vec<(String, GameMetadata)> = Vec::new();
     for (id, console, clean_title, game_key) in missing_rows {

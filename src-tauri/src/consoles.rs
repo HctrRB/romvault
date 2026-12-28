@@ -239,28 +239,56 @@ pub struct DiscInfo {
 /// Detecta número de disco (`(Disc 1)`, `(Disc 2 of 4)`, `(CD 1)`, `(Disk 2)`, `Disc 3`)
 /// y marca discos no jugables (`Passport`, `Bonus Disc`, `Demo Disc`, `Soundtrack`, etc.).
 pub fn parse_disc_info(raw: &str) -> DiscInfo {
-    static RE_DISC_OF: OnceLock<Regex> = OnceLock::new();
-    static RE_DISC_SINGLE: OnceLock<Regex> = OnceLock::new();
-
-    let re_of = RE_DISC_OF.get_or_init(|| {
-        Regex::new(r"(?i)(?:\b(?:disc|disk|cd)\s*(\d{1,2})\s*(?:of|/)\s*(\d{1,2})\b)").unwrap()
+    // Ruta rápida sin asignaciones ni regex para el >95% de títulos sin palabras clave de disco/bonus
+    let bytes = raw.as_bytes();
+    let has_keyword = bytes.windows(2).any(|w| {
+        matches!(
+            (w[0].to_ascii_lowercase(), w[1].to_ascii_lowercase()),
+            (b'd', b'i')
+                | (b'c', b'd')
+                | (b'p', b'a')
+                | (b'b', b'o')
+                | (b'd', b'e')
+                | (b'm', b'a')
+                | (b's', b'o')
+                | (b'w', b'e')
+                | (b'p', b'r')
+                | (b's', b'a')
+        )
     });
-    let re_single = RE_DISC_SINGLE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:disc|disk|cd)\s*(\d{1,2})\b").unwrap()
-    });
+    if !has_keyword {
+        return DiscInfo::default();
+    }
 
-    let (disc_number, disc_total) = if let Some(cap) = re_of.captures(raw) {
-        let num = cap[1].parse::<u8>().ok().filter(|&n| n >= 1 && n <= 16);
-        let tot = cap[2].parse::<u8>().ok().filter(|&n| n >= 1 && n <= 16);
-        (num, tot)
-    } else if let Some(cap) = re_single.captures(raw) {
-        let num = cap[1].parse::<u8>().ok().filter(|&n| n >= 1 && n <= 16);
-        (num, None)
+    let low = raw.to_lowercase();
+    let might_have_disc =
+        low.contains("disc") || low.contains("disk") || low.contains("cd");
+
+    let (disc_number, disc_total) = if might_have_disc {
+        static RE_DISC_OF: OnceLock<Regex> = OnceLock::new();
+        static RE_DISC_SINGLE: OnceLock<Regex> = OnceLock::new();
+
+        let re_of = RE_DISC_OF.get_or_init(|| {
+            Regex::new(r"(?i)(?:\b(?:disc|disk|cd)\s*(\d{1,2})\s*(?:of|/)\s*(\d{1,2})\b)").unwrap()
+        });
+        let re_single = RE_DISC_SINGLE.get_or_init(|| {
+            Regex::new(r"(?i)\b(?:disc|disk|cd)\s*(\d{1,2})\b").unwrap()
+        });
+
+        if let Some(cap) = re_of.captures(raw) {
+            let num = cap[1].parse::<u8>().ok().filter(|&n| (1..=16).contains(&n));
+            let tot = cap[2].parse::<u8>().ok().filter(|&n| (1..=16).contains(&n));
+            (num, tot)
+        } else if let Some(cap) = re_single.captures(raw) {
+            let num = cap[1].parse::<u8>().ok().filter(|&n| (1..=16).contains(&n));
+            (num, None)
+        } else {
+            (None, None)
+        }
     } else {
         (None, None)
     };
 
-    let low = raw.to_lowercase();
     let is_non_playable = low.contains("passport")
         || low.contains("bonus disc")
         || low.contains("bonus cd")

@@ -107,22 +107,17 @@
 >
 	<div class="relative flex-1 overflow-hidden bg-[#0a0a0d]">
 		{#if mediaSrc && !imgFailed}
-			<img
-				src={mediaSrc}
-				alt=""
-				aria-hidden="true"
-				loading="lazy"
-				decoding="async"
-				class="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-18 blur-lg"
-			/>
-			<div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/20 via-transparent to-[#0a0a0d]/85"></div>
+			<div
+				class="pointer-events-none absolute inset-0"
+				style="background: radial-gradient(circle at 50% 38%, rgba(255,255,255,0.06), rgba(10,10,13,0.94) 72%);"
+			></div>
 			<img
 				src={mediaSrc}
 				alt={rom.clean_title}
 				loading="lazy"
 				decoding="async"
 				onerror={handleImgError}
-				class="relative z-10 h-full w-full object-contain p-2.5 drop-shadow-[0_10px_20px_rgba(0,0,0,0.8)]"
+				class="relative z-10 h-full w-full object-contain p-2.5"
 			/>
 		{:else}
 			<div class="flex h-full w-full flex-col items-center justify-center bg-gradient-to-b from-[#16161b] to-[#0a0a0d] p-5 text-center">
@@ -142,13 +137,13 @@
 		{#if rom.local_path || (rom.disc_count ?? 1) > 1}
 			<div class="absolute right-2 top-2 z-20 flex items-center gap-1">
 				{#if (rom.disc_count ?? 1) > 1}
-					<span class="rounded bg-black/80 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-zinc-200 backdrop-blur-sm">
+					<span class="rounded bg-black/85 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-zinc-200">
 						{rom.disc_count}D
 					</span>
 				{/if}
 				{#if rom.local_path}
 					<span
-						class="flex items-center gap-1 rounded bg-black/80 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-zinc-200 backdrop-blur-sm"
+						class="flex items-center gap-1 rounded bg-black/85 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-zinc-200"
 						title={t('card.ready')}
 					>
 						<span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>

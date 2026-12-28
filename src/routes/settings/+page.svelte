@@ -65,16 +65,16 @@
 	];
 
 	const CONSOLE_TABS: { id: string; label: string; coreHint: string }[] = [
-		{ id: 'snes', label: 'SNES', coreHint: 'Snes9x (WASM)' },
-		{ id: 'n64', label: 'N64', coreHint: 'Mupen64Plus-Next (WASM)' },
-		{ id: 'gba', label: 'GBA', coreHint: 'mGBA (WASM)' },
-		{ id: 'gb', label: 'GB', coreHint: 'Gambatte (WASM)' },
-		{ id: 'gbc', label: 'GBC', coreHint: 'Gambatte (WASM)' },
-		{ id: 'ds', label: 'DS', coreHint: 'DeSmuME / melonDS (WASM)' },
-		{ id: 'ps1', label: 'PS1', coreHint: 'PCSX-ReARMed (WASM / GL)' },
-		{ id: 'dreamcast', label: 'Dreamcast', coreHint: 'Flycast (Libretro GL)' },
+		{ id: 'snes', label: 'SNES', coreHint: 'Snes9x (Libretro Nativo)' },
+		{ id: 'n64', label: 'N64', coreHint: 'Mupen64Plus-Next (Libretro GL · JIT)' },
+		{ id: 'gba', label: 'GBA', coreHint: 'mGBA (Libretro Nativo)' },
+		{ id: 'gb', label: 'GB', coreHint: 'Gambatte (Libretro Nativo)' },
+		{ id: 'gbc', label: 'GBC', coreHint: 'Gambatte (Libretro Nativo)' },
+		{ id: 'ds', label: 'DS', coreHint: 'DeSmuME / melonDS (Libretro GL · JIT)' },
+		{ id: 'ps1', label: 'PS1', coreHint: 'PCSX-ReARMed / SwanStation (Libretro GL · JIT)' },
+		{ id: 'dreamcast', label: 'Dreamcast', coreHint: 'Flycast (Libretro GL · JIT)' },
 		{ id: 'ps2', label: 'PS2', coreHint: 'Play! HLE / LRPS2 (Libretro GL)' },
-		{ id: '3ds', label: '3DS', coreHint: 'Azahar / Citra (Libretro GL)' }
+		{ id: '3ds', label: '3DS', coreHint: 'Azahar / Citra (Libretro GL · JIT)' }
 	];
 
 	const HAS_RESOLUTION = new Set(['n64', 'ds', 'ps1', 'dreamcast', 'ps2', '3ds']);

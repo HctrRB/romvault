@@ -20,16 +20,32 @@ function upsertTask(task: DownloadTask) {
 	}
 }
 
+const ACTIVE_STATUSES = new Set(['queued', 'downloading', 'verifying', 'paused']);
+
+const activeByRomId = $derived.by(() => {
+	const map = new Map<string, DownloadTask>();
+	for (const d of downloadsState.items) {
+		if (ACTIVE_STATUSES.has(d.status) && !map.has(d.rom_id)) {
+			map.set(d.rom_id, d);
+		}
+	}
+	return map;
+});
+
+const activeCountMemo = $derived.by(() => {
+	let n = 0;
+	for (const d of downloadsState.items) {
+		if (ACTIVE_STATUSES.has(d.status)) n++;
+	}
+	return n;
+});
+
 export function activeDownloadCount(): number {
-	return downloadsState.items.filter((d) =>
-		['queued', 'downloading', 'verifying', 'paused'].includes(d.status)
-	).length;
+	return activeCountMemo;
 }
 
 export function findDownloadForRom(romId: string): DownloadTask | undefined {
-	return downloadsState.items.find(
-		(d) => d.rom_id === romId && ['queued', 'downloading', 'verifying', 'paused'].includes(d.status)
-	);
+	return activeByRomId.get(romId);
 }
 
 export async function refreshDownloads() {

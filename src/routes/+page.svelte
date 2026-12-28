@@ -21,9 +21,8 @@
 		hero ? resolveMediaSrc(hero.screenshot_local ?? hero.boxart_local, hero.screenshot_url ?? hero.boxart_url) : null
 	);
 
-	onMount(async () => {
-		await loadConsolesAndStats();
-		await loadHomeShelves();
+	onMount(() => {
+		void Promise.all([loadConsolesAndStats(), loadHomeShelves()]);
 	});
 
 	function openRom(rom: RomEntry) {
